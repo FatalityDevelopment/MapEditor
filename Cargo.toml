@@ -1,0 +1,48 @@
+[package]
+name = "map-editor-app"
+version = "0.1.0"
+edition = "2024"
+description = "MapEditor: opens, edits and saves the maps, models, textures and animations of the SOCOM games and others"
+publish = false
+
+[workspace]
+members = ["crates/map-editor"]
+
+[[bin]]
+name = "MapEditor"
+path = "src/main.rs"
+
+[dependencies]
+map-editor = { path = "crates/map-editor" }
+gpui-kit = { version = "=0.13.0" }
+futures = "=0.3.34"
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+raw-window-handle = "=0.6.2"
+serde_json = "=1.0.145"
+smallvec = "=1.16.6"
+
+[build-dependencies]
+# Puts the icon in the program; the version GPUI already builds.
+embed-resource = "=3.0.12"
+
+[dev-dependencies]
+map-editor = { path = "crates/map-editor", features = ["fixture"] }
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Debug builds: dependencies optimised (GPUI is slow unoptimised), the app itself not.
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# The workspace's own crates are not among those, and this one draws the 3D views on the CPU.
+[profile.dev.package.map-editor]
+opt-level = 2
