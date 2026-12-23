@@ -1,20 +1,14 @@
-//! MapEditor: the maps, models, textures and animations of the SOCOM games and others, drawn with GPUI (Zed's UI
-//! framework) in one process.
-//!
-//! `base` has no workbench knowledge, `platform` holds the registries, `workbench` renders what is registered, and
-//! every feature lives in `contrib`. The file formats, the edits and the 3D renderer are the crate `map-editor`.
+//! The program: MapEditor in a window of its own, or its MCP server (`MapEditor.exe mcp`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod base;
-mod contrib;
-mod platform;
-mod theme;
-mod workbench;
-
 use std::path::PathBuf;
 
-use contrib::{map_editor, mcp, settings};
+use map_editor_app::{
+    base,
+    contrib::{self, map_editor, mcp, settings},
+    theme, workbench,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -8,9 +8,15 @@ publish = false
 [workspace]
 members = ["crates/map-editor"]
 
+# Code Designer Studio builds the editor in from this.
+[lib]
+name = "map_editor_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "MapEditor"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 map-editor = { path = "crates/map-editor" }

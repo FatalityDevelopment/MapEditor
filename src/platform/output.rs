@@ -100,6 +100,9 @@ pub fn append(cx: &mut App, channel: &str, line: impl Into<SharedString>) {
 /// A timestamped `[info]` line in the main channel ("2026-12-13 18:46:51.014 [info] ...").
 pub fn log(cx: &mut App, message: impl AsRef<str>) {
     let message = message.as_ref();
+    if let Some(host) = super::host::get(cx) {
+        return (host.log)(cx, message.to_owned());
+    }
     let line = if message.starts_with('[') {
         format!("{} {message}", timestamp())
     } else {

@@ -14,7 +14,7 @@ pub type Run = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 pub type When = Rc<dyn Fn(&App) -> bool>;
 
 #[derive(Clone, PartialEq, Debug, Action)]
-#[action(namespace = studio, no_json)]
+#[action(namespace = map_editor, no_json)]
 pub struct RunCommand {
     pub id: SharedString,
     pub arg: Option<SharedString>,
@@ -152,6 +152,9 @@ pub fn execute_with(
     cx: &mut App,
 ) {
     let id = id.into();
+    if let Some(host) = super::host::get(cx) {
+        return (host.run_command)(id, arg, window, cx);
+    }
     window.defer(cx, move |window, cx| {
         let Some(command) = get(cx, &id) else {
             crate::platform::output::log(cx, format!("[warning] command '{id}' not found"));

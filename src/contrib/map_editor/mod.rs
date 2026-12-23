@@ -57,6 +57,7 @@ use crate::{
         configuration,
         contributions::{self, EditorInput, EditorInstance},
         dialogs::{self, FileType},
+        host::Host,
         keybindings,
         menus::{self, MenuEntry},
         notifications,
@@ -255,7 +256,7 @@ fn play(map: &Entity<Map>, window: &mut Window, cx: &mut App) {
     let m = map.read(cx);
     let own = map_editor::store::split(m.session.path()).map(|s| s.0);
     match own {
-        Some(disc) if m.dirty.is_empty() => play::start(&disc, cx),
+        Some(disc) if m.dirty.is_empty() => play::start(&disc, window, cx),
         None if m.dirty.is_empty() => notifications::info(
             cx,
             "It has no unsaved edits to put on a disc. Start the game's disc, or open the map from it.",
@@ -310,7 +311,7 @@ fn save_disc(map: &Entity<Map>, plays: bool, window: &mut Window, cx: &mut App) 
             });
             let Ok(work) = work else { return };
             let done = work.await;
-            let _ = cx.update(|_, cx| match done {
+            let _ = cx.update(|window, cx| match done {
                 Ok(done) => {
                     let names: Vec<_> = done.files.iter().map(|f| f.0.as_str()).collect();
                     let mut text =
@@ -321,10 +322,10 @@ fn save_disc(map: &Entity<Map>, plays: bool, window: &mut Window, cx: &mut App) 
                     }
                     if plays {
                         notifications::info(cx, text);
-                        return play::start(&done.path, cx);
+                        return play::start(&done.path, window, cx);
                     }
-                    notifications::with_action(cx, text, "Play", move |_, cx| {
-                        play::start(&done.path, cx)
+                    notifications::with_action(cx, text, "Play", move |window, cx| {
+                        play::start(&done.path, window, cx)
                     });
                 }
                 Err(e) => notifications::error(cx, e, viewport::CHANNEL),
@@ -386,9 +387,29 @@ fn package_types() -> [FileType; 1] {
     }]
 }
 
-pub fn activate(cx: &mut App) {
-    preferences::register(cx);
-    welcome::register(cx);
+/// Puts the editor into a host's window: what it registers is left in the registries for the host to take over. The
+/// settings are the host's to show, and what only MapEditor's own window has (Welcome, recent files, keys) is left out.
+pub fn activate_in(host: Host, cx: &mut App) {
+    maps::keep_edits_in(host.autosave.clone());
+    cx.set_global(host);
+    activate_editor(cx);
+}
+
+/// The open maps and packages: where each is, its session's id and whether it has unsaved edits.
+pub fn open_maps(cx: &App) -> Vec<(PathBuf, String, bool)> {
+    let of = |m: &Entity<Map>| {
+        let m = m.read(cx);
+        (
+            m.session.path().to_owned(),
+            m.id.clone(),
+            !m.dirty.is_empty(),
+        )
+    };
+    maps::list(cx).iter().map(of).collect()
+}
+
+/// The pages, the commands that open them and the AI tools.
+fn activate_editor(cx: &mut App) {
     maps::keep_edits_often(cx);
     contributions::register_editor_type(cx, EDITOR, |input, window, cx| {
         let path = input.resource.to_string();
@@ -566,6 +587,23 @@ pub fn activate(cx: &mut App) {
         })
         .category("Map Editor"),
     );
+    commands::register(
+        cx,
+        Command::with_arg(CHOSEN, "Choose", |line, window, cx| {
+            let then = cx.default_global::<Choosing>().0.take();
+            if let (Some(then), Some(Ok(i))) = (then, line.map(|l| l.parse())) {
+                then(i, window, cx);
+            }
+        })
+        .hidden(),
+    );
+    tools::activate(cx);
+}
+
+pub fn activate(cx: &mut App) {
+    preferences::register(cx);
+    welcome::register(cx);
+    activate_editor(cx);
     let any = |_: &App| !recent::list().is_empty();
     commands::register(
         cx,
@@ -603,16 +641,6 @@ pub fn activate(cx: &mut App) {
         cx,
         Command::new(SHOW_WELCOME, "Welcome", welcome::show).category("Help"),
     );
-    commands::register(
-        cx,
-        Command::with_arg(CHOSEN, "Choose", |line, window, cx| {
-            let then = cx.default_global::<Choosing>().0.take();
-            if let (Some(then), Some(Ok(i))) = (then, line.map(|l| l.parse())) {
-                then(i, window, cx);
-            }
-        })
-        .hidden(),
-    );
     for (order, command) in [
         OPEN,
         OPEN_FOLDER,
@@ -637,7 +665,6 @@ pub fn activate(cx: &mut App) {
     menus::register(cx, MenuEntry::new("help", "0_welcome", 1., SHOW_WELCOME));
     keybindings::register(cx, "ctrl+o", OPEN);
     keybindings::register(cx, "ctrl+r", OPEN_RECENT);
-    tools::activate(cx);
 }
 
 #[cfg(test)]
@@ -655,6 +682,57 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::component::init(cx);
             activate(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn another_program_can_have_the_editor(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Told(Vec<String>);
+        impl Global for Told {}
+        fn tell(cx: &mut App, what: impl Into<String>) {
+            cx.default_global::<Told>().0.push(what.into());
+        }
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            gpui_kit::component::init(cx);
+            let host = Host {
+                open_editor: |input, _, _, cx| tell(cx, format!("open {}", input.type_id)),
+                run_command: |id, _, _, cx| tell(cx, format!("run {id}")),
+                pick: |title, items, _, cx| tell(cx, format!("{title} {}", items.len())),
+                ask: |_, value, then, window, cx| then(value.to_string(), window, cx),
+                notify: |cx, _, text, _, _| tell(cx, text),
+                log: |cx, text| tell(cx, text),
+                setting: |_, key| json!(key.len()),
+                set_setting: |cx, key, value| tell(cx, format!("{key} = {value}")),
+                dialog: |_, _| Some(dialogs::Answer::Cancel),
+                play: |console, _, _, cx| tell(cx, format!("play {console}")),
+                autosave: std::env::temp_dir().join("map-editor-host-test"),
+            };
+            activate_in(host, cx);
+            // The host's window has these, and shows the settings.
+            assert!(commands::get(cx, OPEN).is_some() && commands::get(cx, OPEN_RECENT).is_none());
+            assert!(ai_tools::find(cx, "assets_open").is_some());
+            assert!(configuration::find(cx, "mapEditor.moveSpeed").is_none());
+            assert_eq!(configuration::get(cx, "four"), json!(4));
+            show_assets(Path::new("C:\\nowhere"), window, cx);
+            screen::set_blueprint(true, cx);
+            commands::execute("some.command", window, cx);
+            notifications::info(cx, "said");
+            crate::platform::output::log(cx, "logged");
+            choose("Which?", vec![Default::default()], window, cx, |_, _, _| {});
+            quick_input::prompt_with("Name", "a", |s, _, cx| tell(cx, s), window, cx);
+            let told = &cx.global::<Told>().0;
+            let all = [
+                "open mapEditor.assets",
+                "mapEditor.background = \"blueprint\"",
+                "run some.command",
+                "said",
+                "logged",
+                "Which? 1",
+                "a",
+            ];
+            assert_eq!(told, &all);
         });
     }
 

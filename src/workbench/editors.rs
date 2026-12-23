@@ -71,6 +71,9 @@ fn same(a: &EditorInput, b: &EditorInput) -> bool {
 /// Opens `input` in a tab of the active group (or focuses its open tab there). A preview (`pinned: false`) takes
 /// the place of the group's preview tab.
 pub fn open_editor(input: EditorInput, pinned: bool, window: &mut Window, cx: &mut App) {
+    if let Some(host) = crate::platform::host::get(cx) {
+        return (host.open_editor)(input, pinned, window, cx);
+    }
     let existing = read(cx, |wb, _| {
         wb.group()
             .editors

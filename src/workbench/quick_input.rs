@@ -58,6 +58,9 @@ pub fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if let Some(host) = crate::platform::host::get(cx) {
+        return (host.pick)(placeholder.into(), items, window, cx);
+    }
     let state = cx.new(|cx| CommandState::new(window, cx));
     state.update(cx, |s, cx| s.focus(window, cx));
     update(cx, |wb, cx| {
@@ -108,6 +111,9 @@ pub fn prompt_with(
 ) {
     let placeholder: SharedString = placeholder.into();
     let value: SharedString = value.into();
+    if let Some(host) = crate::platform::host::get(cx) {
+        return (host.ask)(placeholder, value, Rc::new(on_submit), window, cx);
+    }
     let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder.clone()));
     if !value.is_empty() {
         state.update(cx, |s, cx| s.set_value(value, window, cx));

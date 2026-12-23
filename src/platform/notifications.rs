@@ -88,6 +88,9 @@ fn push(
     channel: Option<&'static str>,
     action: Option<(&'static str, Run)>,
 ) {
+    if let Some(host) = super::host::get(cx) {
+        return (host.notify)(cx, severity, text, channel, action);
+    }
     let stay = shown_for(severity, action.is_some());
     let state = cx.default_global::<Notifications>();
     // Said again (a call that keeps failing): counted, not shown over and over.

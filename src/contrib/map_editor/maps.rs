@@ -3,7 +3,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -217,7 +217,17 @@ pub fn preset_folder() -> Option<PathBuf> {
 
 /// Where unsaved edits are kept, for when MapEditor ends before they are saved.
 fn kept_folder() -> Option<PathBuf> {
-    app_folder::folder().map(|d| d.join("map-autosave"))
+    match KEPT_IN.get() {
+        Some(dir) => Some(dir.clone()),
+        None => app_folder::folder().map(|d| d.join("map-autosave")),
+    }
+}
+
+/// The folder of the program the editor is in, when that is not MapEditor.
+static KEPT_IN: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn keep_edits_in(dir: PathBuf) {
+    let _ = KEPT_IN.set(dir);
 }
 
 /// Offers to put back the edits of a map that MapEditor ended with before they were saved.

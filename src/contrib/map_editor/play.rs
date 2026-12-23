@@ -6,10 +6,10 @@ use std::{
     process::{Command, Stdio},
 };
 
-use gpui_kit::App;
+use gpui_kit::{App, Window};
 
 use super::viewport;
-use crate::platform::{commands, configuration, notifications};
+use crate::platform::{commands, configuration, host, notifications};
 
 /// Ps2Emulator's.
 pub const PS2_ARGUMENTS: &str = "bios ${bios} --window --fast-boot --disc ${disc}";
@@ -107,13 +107,16 @@ fn run(program: &Path, args: &[String]) -> Result<(), String> {
     ))
 }
 
-pub fn start(disc: &Path, cx: &mut App) {
+pub fn start(disc: &Path, window: &mut Window, cx: &mut App) {
     let console = match map_editor::store::disc(disc) {
         Ok(d) => d.console(),
         Err(e) => {
             return notifications::error(cx, format!("{}: {e}", disc.display()), viewport::CHANNEL);
         }
     };
+    if let Some(host) = host::get(cx) {
+        return (host.play)(console, disc, window, cx);
+    }
     let (program, args) = match command(console, disc, cx) {
         Ok(c) => c,
         Err(e) => {

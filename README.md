@@ -58,6 +58,10 @@ The open MapEditor listens on loopback only, and `%APPDATA%\MapEditor\mcp.json` 
 - `src/workbench`: draws what is registered, looking like VS Code: title bar, tabs, panel, quick input.
 - `src/contrib`: the features. `map_editor/` has the pages, `mcp.rs` and `mcp_app.rs` the MCP server.
 
+It is also a library (`src/lib.rs`): Code Designer Studio builds the editor in and shows it in its own tabs. It gives a
+`Host` (`src/platform/host.rs`), which answers what the editor asks of its window, and takes over the pages, commands
+and AI tools the editor registered (`map_editor::activate_in`).
+
 The 3D views are drawn by the CPU, across all cores, into an image GPUI shows: GPUI offers no surface for one's own
 GPU drawing on Windows. The renderer is behind one function (`render::draw`), so a GPU one can take its place.
 
