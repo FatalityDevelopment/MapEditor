@@ -69,6 +69,9 @@ pub fn last(cx: &App) -> Option<String> {
 }
 
 fn take(cx: &mut App, what: String) -> Option<Answer> {
+    if let Some(host) = super::host::get(cx) {
+        return (host.dialog)(cx, what);
+    }
     let d = cx.default_global::<Dialogs>();
     let answer = d
         .preset
@@ -85,7 +88,7 @@ fn take(cx: &mut App, what: String) -> Option<Answer> {
 type Paths = Result<Result<Option<Vec<PathBuf>>, ()>, ()>;
 
 /// A file or folder picker: as `App::prompt_for_paths`.
-pub fn prompt_for_paths(
+pub(crate) fn prompt_for_paths(
     cx: &mut App,
     options: PathPromptOptions,
 ) -> impl Future<Output = Paths> + use<> {
@@ -110,7 +113,7 @@ pub fn prompt_for_paths(
 }
 
 /// A question with buttons: as `Window::prompt`; the answer is the button's index.
-pub fn prompt(
+pub(crate) fn prompt(
     window: &mut Window,
     cx: &mut App,
     level: PromptLevel,

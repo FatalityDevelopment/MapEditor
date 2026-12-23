@@ -1,7 +1,8 @@
 # MapEditor
 
 A Windows program (Rust + GPUI) that edits the maps, models, textures and animations of the SOCOM games and others. It is a
-program of its own beside Code Designer Studio and the emulators: Studio only starts it. See README.md for the layout.
+program of its own, and a library: Code Designer Studio builds the editor in and shows it in its own tabs. See README.md
+for the layout.
 
 ## Rules for AI assistants
 
@@ -14,6 +15,9 @@ program of its own beside Code Designer Studio and the emulators: Studio only st
   `cargo test --workspace`. Every commit builds and passes on its own.
 - **The workbench owns no feature.** Features live in `src/contrib/` and use the registries in `src/platform/`; formats,
   edits and drawing go in `crates/map-editor`, which has no UI.
+- **The editor works in both.** What it needs of its window goes through `platform/`, which hands it to Studio when it is
+  the host (`platform/host.rs`). A change to that file, or to what the registries hold, needs Studio's
+  `native/src/contrib/map_editor.rs` changed with it.
 - Never commit game files, or anything made from them. Tests build their own packages in code.
 - Look like VS Code: its command ids, default keybindings, codicons and colours.
 - No UI frameworks besides GPUI; small dependencies, exact versions. UI state per user goes through `base/storage.rs`.

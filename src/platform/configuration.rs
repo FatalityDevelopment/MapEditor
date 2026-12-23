@@ -241,6 +241,9 @@ pub fn find(cx: &App, key: &str) -> Option<Setting> {
 
 /// The user's value when it is set and of the right kind, else the default.
 pub fn get(cx: &App, key: &str) -> Value {
+    if let Some(host) = super::host::get(cx) {
+        return (host.setting)(cx, key);
+    }
     let Some(setting) = find(cx, key) else {
         return Value::Null;
     };
@@ -270,6 +273,9 @@ pub fn is_modified(cx: &App, key: &str) -> bool {
 
 /// Sets a setting in settings.json (keeping the file's comments); the default value removes it, as VS Code does.
 pub fn update(cx: &mut App, key: &str, value: Value) {
+    if let Some(host) = super::host::get(cx) {
+        return (host.set_setting)(cx, key, value);
+    }
     let default = find(cx, key).map(|s| s.default);
     let remove = default.as_ref() == Some(&value);
     let path = settings_path();
