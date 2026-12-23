@@ -1,0 +1,69 @@
+# MapEditor
+
+Opens, edits and saves the maps, models, textures and animations of:
+
+- SOCOM II, in full: SOCOM Map Builder, rewritten in Rust as a Windows program;
+- SOCOM, SOCOM 3, Combined Assault, Fireteam Bravo 1, 2 and 3, Star Wars: Battlefront and Grand Theft Auto: San Andreas,
+  with fewer edits. Their models can be exported to SOCOM II.
+
+No game files are in this repository: open your own disc images.
+
+## Using it
+
+`MapEditor.exe [file, folder or disc image]...`, or File > Open Map… (Ctrl+O) and Open Disc or Asset File…. One MapEditor runs at a
+time: starting it again opens the files in the one that is open.
+
+- **The map**, in 3D. What it places, its models and its problems are listed on the left; what is selected is moved,
+  turned and scaled with its handles or by numbers, copied, deleted, and any of the package's props is placed with a
+  click. Undo and redo, Save (the original stays once as .bak), Save to a Copy, and Save as Memory Card Pack.
+- Shift and drag (or Shift+click) works on several things at once: moved, turned, scaled, lined up, stood on the
+  ground, hidden, copied to another map or kept as a prefab. Drags keep to a grid, the ground or corners as the Snap
+  menu says. A model is placed with a click (P) or painted with a brush (B). The panels on the right have what is
+  selected, the map's actions, its mission (objectives, actors, weapons, texts) and every edit made; the View menu
+  has the layers, what is solid among them, shading, light, bookmarks and walking. M measures, N is the minimap.
+- **Models**: double-click a prop, or Open Models…. 1 to 5 choose what a click takes (the model, a drawing, a batch,
+  vertices, faces); it is moved, turned and scaled as on the map, extruded, inset (I), copied, mirrored and added to
+  with shapes or an OBJ. The UV editor is under it. P paints the model's colours, T its texture; textures are
+  replaced, added, imported and exported as PNG, and palettes changed colour by colour.
+- **Animations** and characters: Open Animations….
+- **Discs**: Open Disc or Asset File… browses an image down to its records. Save to a New Disc Image writes a copy of the
+  disc with the edits, and Play in the Emulator starts one: Settings > Play in the Emulator says which emulator,
+  and with what.
+- **Background**: dark, or blueprint paper with a grid (View > Blueprint Background).
+- Unsaved edits are kept every few minutes (Map Editor: Autosave Minutes) and offered again after a crash.
+
+Settings (Ctrl+,), keyboard shortcuts, prefabs and presets are in `%APPDATA%\MapEditor`. When it starts for the first
+time it copies there what the Map Editor of Code Designer Studio kept.
+
+## With an AI agent
+
+`MapEditor.exe mcp` is an MCP server on standard input and output. Its tools (`assets_open`, `assets_edit`,
+`assets_view`, …) work in the MapEditor that is open, on the same map and with the same undo as the user, and open it
+when it is not; the `ui_*` ones look at the window and use it. For Claude Code:
+
+```powershell
+claude mcp add map-editor -- C:\path\to\MapEditor.exe mcp
+```
+
+Code Designer Studio lists it by itself (its Map Editor pack) once it knows where the program is.
+
+The open MapEditor listens on loopback only, and `%APPDATA%\MapEditor\mcp.json` has its port and a token of that run.
+
+## The code
+
+- `crates/map-editor`: the file formats, packages, edits, undo, saving and the 3D renderer, which know nothing of the
+  UI. Its tests make their own small maps.
+- `src/base`: icons, safe file writes, storage; no knowledge of the workbench.
+- `src/platform`: the registries: commands, menus, keybindings, settings, editors, notifications, AI tools.
+- `src/workbench`: draws what is registered, looking like VS Code: title bar, tabs, panel, quick input.
+- `src/contrib`: the features. `map_editor/` has the pages, `mcp.rs` and `mcp_app.rs` the MCP server.
+
+The 3D views are drawn by the CPU, across all cores, into an image GPUI shows: GPUI offers no surface for one's own
+GPU drawing on Windows. The renderer is behind one function (`render::draw`), so a GPU one can take its place.
+
+```powershell
+cargo run --release
+cargo fmt --all --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
+```
+
+GitHub runs the checks on every pull request.

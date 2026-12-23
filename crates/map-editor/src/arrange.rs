@@ -1,0 +1,339 @@
+//! Where things go: lined up and spread out, scattered by a brush, stood on a slope; and the checks of a map that need
+//! it drawn: what floats, what is there twice, and where there is too much.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{Value, json};
+
+use crate::{
+    matrix::{Matrix, Vec3, compose, multiply, position_of, turn},
+    scene::{Layer, Scene, Target, cross, dot, length, sub},
+    zipper::geo::At,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Align {
+    Low,
+    Middle,
+    High,
+    /// As far from one another, from the first to the last.
+    Spread,
+}
+
+/// The box round an item, in the world.
+pub fn bounds(scene: &Scene, item: usize) -> [Vec3; 2] {
+    let i = &scene.items[item];
+    let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for corner in 0..8 {
+        let p = std::array::from_fn(|k| match corner >> k & 1 {
+            0 => i.mesh.min[k],
+            _ => i.mesh.max[k],
+        });
+        let p = crate::matrix::apply(&i.matrix, p);
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    [min, max]
+}
+
+/// Where things in these boxes go along an axis: how far each.
+pub fn align(boxes: &[[Vec3; 2]], axis: usize, how: Align) -> Vec<f32> {
+    let low = |b: &[Vec3; 2]| b[0][axis];
+    let high = |b: &[Vec3; 2]| b[1][axis];
+    let middle = |b: &[Vec3; 2]| (low(b) + high(b)) / 2.;
+    let least = boxes.iter().map(low).fold(f32::MAX, f32::min);
+    let most = boxes.iter().map(high).fold(f32::MIN, f32::max);
+    if how != Align::Spread {
+        return boxes
+            .iter()
+            .map(|b| match how {
+                Align::Low => least - low(b),
+                Align::High => most - high(b),
+                _ => (least + most) / 2. - middle(b),
+            })
+            .collect();
+    }
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|a, b| middle(&boxes[*a]).total_cmp(&middle(&boxes[*b])));
+    let mut out = vec![0.; boxes.len()];
+    if let [first, .., last] = order[..] {
+        let (from, to) = (middle(&boxes[first]), middle(&boxes[last]));
+        for (n, i) in order.iter().enumerate() {
+            let at = from + (to - from) * n as f32 / (order.len() - 1) as f32;
+            out[*i] = at - middle(&boxes[*i]);
+        }
+    }
+    out
+}
+
+/// The turn that stands something on a slope: its up along `normal`.
+pub fn lean(normal: Vec3) -> Matrix {
+    let up = [0., 1., 0.];
+    let axis = cross(up, normal);
+    let sin = length(axis);
+    if sin < 1e-6 {
+        return compose([0.; 3], 0., 1.);
+    }
+    turn(
+        axis.map(|v| v / sin),
+        sin.atan2(dot(up, normal)).to_degrees(),
+    )
+}
+
+/// Chance, the same for the same start.
+pub struct Chance(pub u64);
+
+impl Chance {
+    /// From 0 up to 1.
+    pub fn roll(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    pub fn between(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.roll()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Brush {
+    pub radius: f32,
+    /// The least room between two.
+    pub spacing: f32,
+    /// How much of the room there is gets filled, up to 1.
+    pub density: f32,
+    /// The steepest ground it paints on, in degrees.
+    pub slope: f32,
+}
+
+/// New places on the ground round `at`, none nearer than the spacing to one another or to what is in `taken`.
+pub fn scatter(
+    scene: &Scene,
+    at: Vec3,
+    brush: &Brush,
+    taken: &mut Vec<Vec3>,
+    chance: &mut Chance,
+) -> Vec<(Vec3, Vec3)> {
+    let mut out = Vec::new();
+    let room = (brush.radius / brush.spacing.max(0.1)).powi(2) * brush.density.clamp(0., 1.);
+    let least = brush.slope.to_radians().cos();
+    for _ in 0..(room.ceil() as usize).clamp(1, 500) {
+        let (far, way) = (
+            chance.roll().sqrt() * brush.radius,
+            chance.roll() * std::f32::consts::TAU,
+        );
+        let (x, z) = (at[0] + far * way.cos(), at[2] + far * way.sin());
+        if taken
+            .iter()
+            .any(|t| (t[0] - x).hypot(t[2] - z) < brush.spacing)
+        {
+            continue;
+        }
+        // From over a slope's top, not from the roof over it.
+        let from = at[1] + brush.radius.max(4.);
+        let Some(g) = scene.ground([x, from, z], &HashSet::new()) else {
+            continue;
+        };
+        if g.normal[1] < least {
+            continue;
+        }
+        let place = [x, g.y, z];
+        taken.push(place);
+        out.push((place, g.normal));
+    }
+    out
+}
+
+/// More than this above what is under it, it floats.
+const FLOATS: f32 = 1.;
+/// The side of the squares the triangles are counted in.
+const SQUARE: f32 = 256.;
+
+/// What is wrong with how a map is laid out, as `validate` reports it.
+pub fn check(scene: &Scene) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut add = |severity: &str, code: &str, message: String, at: At| {
+        let mut p = json!({ "severity": severity, "code": code, "message": message });
+        let (key, index) = at.key();
+        p[key] = json!(index);
+        out.push(p);
+    };
+    let mut seen: HashMap<(&str, [i32; 3]), &str> = HashMap::new();
+    let mut squares: HashMap<[i32; 2], (usize, Vec<At>)> = HashMap::new();
+    for (n, item) in scene.items.iter().enumerate() {
+        let Target::Instance(i) = item.target else {
+            continue;
+        };
+        if !matches!(item.layer, Layer::Props | Layer::Clutter) {
+            continue;
+        }
+        let i = &scene.instances[i];
+        let [low, high] = bounds(scene, n);
+        let at = position_of(&item.matrix);
+        let middle = [
+            (low[0] + high[0]) / 2.,
+            low[1] + 0.5,
+            (low[2] + high[2]) / 2.,
+        ];
+        let gap = scene
+            .ground(middle, &HashSet::from([n]))
+            .map(|g| low[1] - g.y);
+        if let Some(gap) = gap.filter(|g| *g > FLOATS) {
+            let severity = if item.layer == Layer::Clutter {
+                "warning"
+            } else {
+                "info"
+            };
+            let text = format!(
+                "{} ({}) floats {gap:.1} units above what is under it.",
+                i.name, i.model
+            );
+            add(severity, "floating", text, i.at);
+        }
+        let place = at.map(|v| (v / 0.05).round() as i32);
+        match seen.get(&(i.model.as_str(), place)) {
+            Some(first) => {
+                let text = format!(
+                    "{} is a second {} on top of {first}: delete one.",
+                    i.name, i.model
+                );
+                add("warning", "stacked", text, i.at);
+            }
+            None => {
+                seen.insert((&i.model, place), &i.name);
+            }
+        }
+        let count: usize = item.mesh.parts.iter().map(|p| p.triangles.len()).sum();
+        let square = squares
+            .entry([at[0], at[2]].map(|v| (v / SQUARE).floor() as i32))
+            .or_default();
+        square.0 += count;
+        square.1.push(i.at);
+    }
+    let usual = squares.values().map(|s| s.0).sum::<usize>() as f32 / squares.len().max(1) as f32;
+    let mut dense: Vec<_> = squares
+        .iter()
+        .filter(|(_, (n, all))| {
+            squares.len() >= 4 && all.len() > 1 && *n as f32 > (usual * 4.).max(15_000.)
+        })
+        .collect();
+    dense.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+    for ([x, z], (n, all)) in dense.into_iter().take(5) {
+        let text = format!(
+            "The {SQUARE} by {SQUARE} units at ({}, {}) draw {n} triangles in {} things, {:.1} times what is usual here.",
+            *x as f32 * SQUARE,
+            *z as f32 * SQUARE,
+            all.len(),
+            *n as f32 / usual
+        );
+        add("info", "dense-area", text, all[0]);
+    }
+    out
+}
+
+/// Nearest corner of an item to a pixel, within `reach` pixels.
+pub fn corner_at(
+    scene: &Scene,
+    item: usize,
+    camera: &crate::render::Camera,
+    size: [usize; 2],
+    at: [f32; 2],
+    reach: f32,
+) -> Option<Vec3> {
+    let i = &scene.items[item];
+    i.mesh
+        .parts
+        .iter()
+        .flat_map(|p| &p.vertices)
+        .filter_map(|v| {
+            let p = crate::matrix::apply(&i.matrix, v.position);
+            let [x, y, far] = camera.project(p, size)?;
+            let off = (x - at[0]).hypot(y - at[1]);
+            // Of two as near on the screen, the one in front.
+            (off <= reach).then_some((off + far * 1e-3, p))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, p)| p)
+}
+
+/// A thing's matrix once it stands on the ground under it, by the lowest of it. None where there is no ground.
+pub fn dropped(scene: &Scene, item: usize, skip: &HashSet<usize>) -> Option<Matrix> {
+    let [low, high] = bounds(scene, item);
+    let m = scene.items[item].matrix;
+    let at = position_of(&m);
+    let from = [at[0], (low[1] + high[1]) / 2. + 0.5, at[2]];
+    let g = scene.ground(from, skip)?;
+    Some(multiply(&compose([0., g.y - low[1], 0.], 0., 1.), &m))
+}
+
+/// How far two places are, in units and in metres.
+pub fn distance(a: Vec3, b: Vec3) -> (f32, f32) {
+    let far = length(sub(b, a));
+    (far, far / 10.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{fixture::Folder, zipper::package::Package};
+
+    fn scene(name: &str) -> Scene {
+        let dir = Folder::new(name);
+        Scene::build(&Package::open(&dir.zdb()).unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn lines_up_and_spreads() {
+        let at = |x: f32| [[x, 0., 0.], [x + 2., 1., 1.]];
+        let boxes = [at(0.), at(3.), at(10.)];
+        assert_eq!(align(&boxes, 0, Align::Low), [0., -3., -10.]);
+        assert_eq!(align(&boxes, 0, Align::High), [10., 7., 0.]);
+        assert_eq!(align(&boxes, 0, Align::Middle), [5., 2., -5.]);
+        assert_eq!(align(&boxes, 0, Align::Spread), [0., 2., 0.]);
+    }
+
+    #[test]
+    fn finds_the_ground_and_drops_on_it() {
+        let mut s = scene("ground");
+        let all = HashSet::new();
+        // On the crate, then beside it on the floor.
+        let top = s.ground([10.2, 50., 20.3], &all).unwrap();
+        assert!((top.y - 2.).abs() < 1e-3 && top.item == 1 && top.normal[1] > 0.99);
+        assert_eq!(
+            s.ground([10.2, 50., 20.3], &HashSet::from([1])).unwrap().y,
+            0.
+        );
+        assert!(s.ground([10., -5., 20.], &all).is_none());
+        s.items[1].matrix[13] = 30.;
+        let m = dropped(&s, 1, &HashSet::from([1])).unwrap();
+        assert!(m[13].abs() < 1e-3);
+        assert!(check(&s).iter().any(|p| p["code"] == "floating"));
+    }
+
+    #[test]
+    fn a_brush_keeps_its_room() {
+        let s = scene("brush");
+        let brush = Brush {
+            radius: 20.,
+            spacing: 4.,
+            density: 1.,
+            slope: 40.,
+        };
+        let mut taken = vec![[50., 0., 50.]];
+        let new = scatter(&s, [50., 0., 50.], &brush, &mut taken, &mut Chance(7));
+        assert!(new.len() > 5 && taken.len() == new.len() + 1);
+        for (i, a) in taken.iter().enumerate() {
+            assert!(
+                taken[..i]
+                    .iter()
+                    .all(|b| (a[0] - b[0]).hypot(a[2] - b[2]) >= 4.)
+            );
+        }
+        let up = crate::matrix::apply_direction(&lean([0.6, 0.8, 0.]), [0., 1., 0.]);
+        assert!((up[0] - 0.6).abs() < 1e-5 && (up[1] - 0.8).abs() < 1e-5);
+    }
+}
