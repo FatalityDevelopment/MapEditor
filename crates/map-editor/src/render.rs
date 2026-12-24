@@ -364,7 +364,48 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The item at a pixel. Small things are found from a few pixels beside them.
+    /// The camera it was drawn with, which may have moved on since.
+    pub fn camera(&self) -> Camera {
+        self.camera
+    }
+
+    /// The item at a pixel that `wanted` says yes to, else the nearest one at most `reach` pixels beside it: small
+    /// things are hard to hit.
+    pub fn item_near(
+        &self,
+        x: f32,
+        y: f32,
+        reach: f32,
+        wanted: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let far = reach.ceil() as i32;
+        let mut best: Option<(i32, usize)> = None;
+        for dy in -far..=far {
+            for dx in -far..=far {
+                let away = dx * dx + dy * dy;
+                if away as f32 > reach * reach || best.is_some_and(|b| b.0 <= away) {
+                    continue;
+                }
+                if let Some(i) = self.item_at(x + dx as f32, y + dy as f32)
+                    && wanted(i)
+                {
+                    best = Some((away, i));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Whether something stands before a place, by more than what may be the thing there itself.
+    pub fn hides(&self, p: Vec3) -> bool {
+        let Some([x, y, far]) = self.camera.project(p, self.size) else {
+            return false;
+        };
+        let depth = self.at(x, y).map_or(0., |i| self.depth[i]);
+        depth > 0. && 1. / depth < far - (4. + far * 0.03)
+    }
+
+    /// The item at a pixel.
     pub fn item_at(&self, x: f32, y: f32) -> Option<usize> {
         (self.id(x, y) != NOTHING).then(|| self.id(x, y) as usize - 1)
     }
@@ -1014,6 +1055,14 @@ mod tests {
         assert_eq!(f.item_at(160., 2.), None);
         assert_eq!(f.bgra[..4], [30, 20, 10, 255]);
         assert_eq!(f.item_at(-1., 5.), None);
+        // Just over the crate's edge it is still found, unless something else is wanted.
+        let top = (0..100).find(|y| f.item_at(160., *y as f32) == Some(1));
+        let over = top.unwrap() as f32 - 3.;
+        assert_ne!(f.item_at(160., over), Some(1));
+        assert_eq!(f.item_near(160., over, 4., |i| i == 1), Some(1));
+        assert_eq!(f.item_near(160., over, 2., |i| i == 1), None);
+        // What is behind the crate is hidden; the crate itself is not.
+        assert!(f.hides([10., 1., -20.]) && !f.hides([10., 1., 20.]));
     }
 
     #[test]

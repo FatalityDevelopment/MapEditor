@@ -29,6 +29,8 @@ use crate::{
 /// How many minutes unsaved edits are kept after.
 const AUTOSAVE: &str = "mapEditor.autosaveMinutes";
 const MINUTE: Duration = Duration::from_secs(60);
+/// The picture of the map from above is drawn again so long after an edit.
+const PLAN_REST: Duration = Duration::from_millis(400);
 
 /// What a map's own tables say, read when it changed.
 pub struct Notes {
@@ -40,7 +42,6 @@ pub struct Notes {
     /// The objectives with a place, and how high the ground is there.
     pub objectives: Vec<(Blip, f32)>,
     pub blips: Vec<Blip>,
-    pub plan: Arc<Plan>,
     /// The characters where they start.
     pub crowd: Crowd,
     /// What is wrong with how it is laid out.
@@ -55,7 +56,7 @@ impl Notes {
         let tables = mission::tables(p).unwrap_or_default();
         let ground = |b: &Blip| {
             let g = scene.ground([b.x, 1e5, b.z], &Default::default());
-            g.map_or(0., |g| g.y)
+            g.map_or(scene.min[1], |g| g.y)
         };
         Self {
             action_marks: radar::action_marks(&actions),
@@ -67,8 +68,6 @@ impl Notes {
                 })
                 .collect(),
             blips: radar::blips(scene, &tables, &actions),
-            // The world is not edited here, so its picture from above stays.
-            plan: before.map_or_else(|| Arc::new(Plan::of(p, scene)), |b| b.plan.clone()),
             layout: arrange::check(scene),
             outlines: p.guest.as_ref().map_or(Vec::new(), |g| g.outlines()),
             crowd: Crowd::of(p, &tables, scene, before.map(|b| &b.crowd)),
@@ -85,6 +84,11 @@ pub struct Map {
     /// It ready to draw; a moment behind an edit.
     pub scene: Option<Arc<Scene>>,
     pub notes: Option<Arc<Notes>>,
+    /// The map from above; a moment behind the scene.
+    pub plan: Option<Arc<Plan>>,
+    /// What `radar::stamp` says of the scene.
+    stamp: u64,
+    planning: bool,
     /// Why there is no scene.
     pub problem: Option<String>,
     /// The files with unsaved edits.
@@ -175,7 +179,7 @@ fn add(mut session: Session, cx: &mut App) -> Entity<Map> {
                 let revision = m.session.revision + 1;
                 m.session = session;
                 m.session.revision = revision;
-                m.scene = None;
+                (m.scene, m.plan) = (None, None);
                 m.changed(cx);
             }
         });
@@ -190,6 +194,9 @@ fn add(mut session: Session, cx: &mut App) -> Entity<Map> {
             session,
             scene: None,
             notes: None,
+            plan: None,
+            stamp: 0,
+            planning: false,
             problem: None,
             dirty: Vec::new(),
             pages: 0,
@@ -369,6 +376,7 @@ impl Map {
     /// Goes to another of the maps the package holds.
     pub fn go(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
         self.session.go(id)?;
+        self.plan = None;
         self.changed(cx);
         Ok(())
     }
@@ -417,7 +425,8 @@ impl Map {
         let made = cx.background_executor().spawn(async move {
             let scene = Scene::build(&package, before.as_deref())?;
             let notes = Notes::of(&package, &scene, notes.as_deref());
-            Ok::<_, String>((scene, notes))
+            let stamp = radar::stamp(&package, &scene);
+            Ok::<_, String>((scene, notes, stamp))
         });
         cx.spawn(async move |this, cx| {
             let made = made.await;
@@ -425,9 +434,10 @@ impl Map {
                 this.building = false;
                 this.built = Some(revision);
                 match made {
-                    Ok((scene, notes)) => {
+                    Ok((scene, notes, stamp)) => {
                         this.scene = Some(Arc::new(scene));
                         this.notes = Some(Arc::new(notes));
+                        this.stamp = stamp;
                         this.problem = None;
                     }
                     Err(e) => {
@@ -436,6 +446,45 @@ impl Map {
                     }
                 }
                 this.build(cx);
+                this.draw_plan(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Draws the map from above when it looks different now, once the edits rest.
+    fn draw_plan(&mut self, cx: &mut Context<Self>) {
+        let old = self.plan.as_ref().is_none_or(|p| p.stamp != self.stamp);
+        if self.planning || !self.is_current() || !old || self.scene.is_none() {
+            return;
+        }
+        self.planning = true;
+        let wait = self.plan.is_some().then_some(PLAN_REST);
+        cx.spawn(async move |this, cx| {
+            if let Some(wait) = wait {
+                cx.background_executor().timer(wait).await;
+            }
+            // As the map is by now; when that is being made, this is called again after it.
+            let of = this.update(cx, |this, _| {
+                let of = this.scene.clone().filter(|_| this.is_current());
+                this.planning = of.is_some();
+                of.map(|s| (this.session.package.clone(), s, this.session.revision))
+            });
+            let Ok(Some((package, scene, revision))) = of else {
+                return;
+            };
+            let drawn = cx
+                .background_executor()
+                .spawn(async move { Plan::of(&package, &scene) });
+            let plan = Arc::new(drawn.await);
+            let _ = this.update(cx, |this, cx| {
+                this.planning = false;
+                // Of another place of the package it is no use, and an edit has it drawn again.
+                if this.plan.is_some() || this.session.revision == revision {
+                    this.plan = Some(plan);
+                }
+                this.draw_plan(cx);
                 cx.notify();
             });
         })

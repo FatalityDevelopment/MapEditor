@@ -218,8 +218,9 @@ impl Viewport {
         let size = self.screen.size();
         let inside = |k: usize, v: f32| (a[k].min(b[k])..=a[k].max(b[k])).contains(&v);
         let mut picks = self.selected.clone();
+        let unseen = self.unseen_items(&scene);
         for (n, item) in scene.items.iter().enumerate() {
-            if !self.can_pick(item.layer) || self.unseen_items(&scene).contains(&n) {
+            if !self.can_pick(item.layer) || unseen.contains(&n) {
                 continue;
             }
             let [low, high] = arrange::bounds(&scene, n);

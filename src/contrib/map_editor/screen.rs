@@ -153,6 +153,16 @@ impl Screen {
         Some((frame, [x * fw as f32 / w as f32, y * fh as f32 / h as f32]))
     }
 
+    /// The camera of the picture that is seen, which is a moment behind: what is laid over the picture goes with it.
+    pub fn seen(&self) -> Camera {
+        self.frame.as_ref().map_or(self.camera, |f| f.camera())
+    }
+
+    /// Whether something in the picture stands before a place.
+    pub fn hides(&self, p: Vec3) -> bool {
+        self.frame.as_ref().is_some_and(|f| f.hides(p))
+    }
+
     /// What the camera goes round: what is under the mouse, else a place `ahead`.
     pub fn around(&self, at: [f32; 2], ahead: f32) -> Vec3 {
         self.in_frame(at)

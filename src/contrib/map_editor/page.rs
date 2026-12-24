@@ -152,7 +152,7 @@ impl MapPage {
             action: None,
             acted: None,
             unfolded: None,
-            minimap: cx.new(|_| Minimap::default()),
+            minimap: cx.new(Minimap::new),
             mode: Mode::Select,
             list_width: storage::get_f32(LIST_KEY, LIST_WIDTH),
             sizing: None,
@@ -195,6 +195,11 @@ impl MapPage {
             Err(e) => self.problem = Some(e),
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn minimap(&self) -> Entity<Minimap> {
+        self.minimap.clone()
     }
 
     #[cfg(test)]
@@ -832,6 +837,14 @@ impl MapPage {
                     .checked(minimap.read(cx).on)
                     .on_click(move |_, _, cx| {
                         round.update(cx, |m, cx| m.toggle(cx));
+                    }),
+            );
+            let round = minimap.clone();
+            menu = menu.item(
+                PopupMenuItem::new("Minimap with North Up")
+                    .checked(minimap.read(cx).north_up)
+                    .on_click(move |_, _, cx| {
+                        round.update(cx, |m, cx| m.turn_north_up(cx));
                     }),
             );
             let (shading, light, locked, walking) =
