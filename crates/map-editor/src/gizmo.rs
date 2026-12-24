@@ -59,6 +59,8 @@ pub struct Steps {
     pub grid: f32,
     /// In degrees; 0 for none.
     pub angle: f32,
+    /// In times the size; 0 for none.
+    pub scale: f32,
 }
 
 /// In pixels.
@@ -304,6 +306,8 @@ pub fn drag(
         }
         Handle::Scale | Handle::Stretch(_) => {
             let by = ((from[1] - to[1] + to[0] - from[0]) / 150.).exp();
+            // Never to nothing.
+            let by = stepped(by, steps.scale).max(steps.scale);
             // Along a direction n: 1 + (by - 1) n nT.
             let ways: &[usize] = match &handle {
                 Handle::Stretch(i) => std::slice::from_ref(i),
@@ -396,7 +400,13 @@ mod tests {
         let steps = Steps {
             grid: 4.,
             angle: 45.,
+            scale: 0.25,
         };
+        let by = |to| {
+            let m = drag(Handle::Scale, &camera(), VIEW, &f, [0.; 2], to, steps);
+            scale_of(&m)
+        };
+        assert!((by([40., 0.]) - 1.25).abs() < 1e-4 && (by([-900., 0.]) - 0.25).abs() < 1e-4);
         let stepped = |handle, from, to| drag(handle, &camera(), VIEW, &f, at(from), at(to), steps);
         let m = stepped(Handle::Axis(0), [2., 1., 3.], [6.5, 1., 3.]);
         assert!(near(position_of(&multiply(&m, &start)), [8., 1., 3.]));

@@ -565,6 +565,7 @@ impl Viewport {
             true => Steps {
                 grid: self.grid,
                 angle: self.angle,
+                scale: 0.1,
             },
             false => Steps::default(),
         };

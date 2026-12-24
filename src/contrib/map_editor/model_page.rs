@@ -2,7 +2,11 @@
 //! texture places under it, and what can be changed on the right. It works on the same open package as the map, with
 //! one history for both.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, Global,
@@ -99,6 +103,9 @@ enum Goes {
     Texture(String),
 }
 
+/// The revision, the tab, the filter, the model and what was read of it.
+type RowsOf = (u64, Tab, String, Option<Named>, Option<usize>);
+
 pub struct ModelPage {
     pub path: PathBuf,
     focus: FocusHandle,
@@ -107,6 +114,11 @@ pub struct ModelPage {
     tab: Tab,
     query: Entity<InputState>,
     list: UniformListScrollHandle,
+    rows: Rc<Vec<Row>>,
+    /// What the rows were made of.
+    rows_of: Option<RowsOf>,
+    /// What the list was last scrolled to.
+    revealed: Option<Goes>,
     pub fields: Fields,
     pub beside: Beside,
     /// The texture the panel is of, when it is not the selection's.
@@ -169,6 +181,9 @@ impl ModelPage {
             tab: Tab::Models,
             query,
             list: UniformListScrollHandle::new(),
+            rows: Rc::default(),
+            rows_of: None,
+            revealed: None,
             fields: Fields::default(),
             beside: Beside::Item,
             texture: None,
@@ -466,8 +481,31 @@ impl ModelPage {
 
     fn list(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (_, view, _) = self.open.clone()?;
-        let rows = self.rows(cx);
         let v = view.read(cx);
+        let of = (
+            v.map.read(cx).session.revision,
+            self.tab,
+            self.query.read(cx).value().to_lowercase(),
+            v.model.clone(),
+            v.work.as_ref().map(|w| Arc::as_ptr(w) as usize),
+        );
+        if self.rows_of.as_ref() != Some(&of) {
+            self.rows = Rc::new(self.rows(cx));
+            self.rows_of = Some(of);
+        }
+        let rows = self.rows.clone();
+        // What is open or selected is found in the list.
+        let shown = match self.tab {
+            Tab::Models => v.model.clone().map(Goes::Model),
+            Tab::Parts => v.selected.chunks.first().map(|c| Goes::Batch(*c)),
+            Tab::Textures => None,
+        };
+        if self.revealed != shown {
+            if let Some(i) = rows.iter().position(|r| Some(&r.goes) == shown.as_ref()) {
+                self.list.scroll_to_item(i, ScrollStrategy::Center);
+            }
+            self.revealed = shown;
+        }
         let chosen: Vec<usize> = v.selected.chunks.iter().copied().collect();
         let (hidden, model) = (v.hidden.clone(), v.model.clone());
         let texture = self.shown_texture(cx);
