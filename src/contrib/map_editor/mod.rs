@@ -1418,6 +1418,41 @@ mod tests {
         cx.simulate_keystrokes("ctrl-z q");
         rest(cx);
         assert_eq!(texture(cx), plain);
+        // A stroke is the same however fast the mouse goes, and has no gaps.
+        let far = 48;
+        let mut strokes = Vec::new();
+        for by in [far, 1] {
+            view.update(cx, |v, cx| {
+                v.brush.radius = 0.1;
+                v.set_does(Does::Texture, cx);
+            });
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            let mut to = at;
+            for x in (by..=far).step_by(by as usize) {
+                to = at + point(px(x as f32), px(0.));
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+            }
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            rest(cx);
+            let now = texture(cx);
+            strokes.push(now.iter().zip(&plain).filter(|(a, b)| a != b).count());
+            cx.simulate_keystrokes("ctrl-z q");
+            rest(cx);
+        }
+        let [fast, slow] = strokes[..] else { panic!() };
+        assert!(slow > 0 && fast * 10 > slow * 9, "{strokes:?}");
+        // Ctrl+click takes the texture's colour, and paints nothing; the brackets size the brush.
+        view.update(cx, |v, cx| {
+            v.brush.color = [1, 2, 3];
+            v.set_does(Does::Texture, cx);
+        });
+        cx.simulate_click(at, Modifiers::control());
+        rest(cx);
+        let taken = view.read_with(cx, |v, _| v.brush.color);
+        assert!(plain.as_chunks::<4>().0.iter().any(|c| c[..3] == taken));
+        assert_eq!(texture(cx), plain);
+        cx.simulate_keystrokes("] ] [ q");
+        assert!(view.read_with(cx, |v, _| (v.brush.radius - 0.125).abs() < 1e-4));
         // The UV editor's own buttons work on all that is shown.
         uv.update(cx, |u, cx| {
             u.turn(|m, _| map_editor::uvs::Turn::Scale([-1., 1.], m), cx)
@@ -1559,6 +1594,144 @@ mod tests {
             rest(cx);
         }
         assert!(page.read_with(cx, |p, cx| p.is_dirty(cx)));
+    }
+
+    #[gpui_kit::test]
+    fn a_pose_is_kept_at_the_frame_it_was_typed_at(cx: &mut TestAppContext) {
+        start(cx);
+        let folder = Folder::new("studio-typed-pose");
+        let path = folder.people();
+        folder.tables();
+        let (page, cx) =
+            cx.add_window_view(|window, cx| anim_page::AnimPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1300.), px(800.)));
+        cx.run_until_parked();
+        let (map, view) = page.read_with(cx, |p, _| p.open.clone().expect("the package is open"));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        rest(cx);
+        // Only the active window tells an input that it was left.
+        cx.update(|window, _| window.activate_window());
+        page.update(cx, |p, cx| {
+            p.beside = anim_page::Beside::Bones;
+            cx.notify();
+        });
+        view.update(cx, |v, cx| {
+            v.set_frame(1, cx);
+            v.pick(Some("hips".into()), cx);
+        });
+        rest(cx);
+        let place = |cx: &mut VisualTestContext, frame: i64| {
+            view.update(cx, |v, cx| {
+                v.set_frame(frame, cx);
+                position_of(&v.bones()[v.picked().unwrap()].local)
+            })
+        };
+        let before = [1, 4].map(|f| place(cx, f));
+        place(cx, 1);
+        rest(cx);
+        // A place at frame 1, and then the end of the time line is clicked without Enter.
+        let field = cx.debug_bounds("field-Position").expect("its place");
+        let at = field.origin + point(px(100.), field.size.height / 2.);
+        cx.simulate_click(at, Modifiers::default());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("9");
+        let line = cx.debug_bounds("anim-time").expect("the time line");
+        let end = point(line.right() - px(1.), line.center().y);
+        cx.simulate_click(end, Modifiers::default());
+        rest(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.frame()), 4);
+        let after = [1, 4].map(|f| place(cx, f));
+        assert_eq!(after[1], before[1]);
+        assert!((after[0][0] - 9.).abs() < 0.01, "{after:?}");
+        map.update(cx, |m, cx| m.undo(cx).unwrap());
+
+        // Going round the character does not move the time, also over the line; a drag that began on the line does.
+        place(cx, 2);
+        rest(cx);
+        let left = Some(MouseButton::Left);
+        let from = view.read_with(cx, |v, _| v.screen.bounds.get().unwrap().origin)
+            + point(px(20.), px(20.));
+        let none = Modifiers::default();
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(from + point(px(30.), px(30.)), left, none);
+        cx.simulate_mouse_move(end, left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+        assert_eq!(view.read_with(cx, |v, _| v.frame()), 2);
+        cx.simulate_mouse_down(line.center(), MouseButton::Left, none);
+        cx.simulate_mouse_move(end - point(px(0.), px(200.)), left, none);
+        cx.simulate_mouse_up(end - point(px(0.), px(200.)), MouseButton::Left, none);
+        assert_eq!(view.read_with(cx, |v, _| v.frame()), 4);
+    }
+
+    #[gpui_kit::test]
+    fn another_model_starts_afresh(cx: &mut TestAppContext) {
+        use model_view::Does;
+        start(cx);
+        let folder = Folder::new("studio-afresh");
+        let path = folder.people();
+        folder.tables();
+        let (page, cx) =
+            cx.add_window_view(|window, cx| model_page::ModelPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1300.), px(800.)));
+        cx.run_until_parked();
+        let (map, view, uv) =
+            page.read_with(cx, |p, _| p.open.clone().expect("the package is open"));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        let named = |cx: &mut VisualTestContext, name: &str| {
+            map.read_with(cx, |m, _| {
+                Named::of(m.session.package.resolve(name).unwrap())
+            })
+        };
+        let (man, other) = (named(cx, "MESH_man"), named(cx, "crate"));
+        view.update(cx, |v, cx| v.show(other.clone(), cx));
+        rest(cx);
+
+        // A drag in the UV editor whose end was not seen leaves the model as it was.
+        let plain = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| {
+                let was = &v.work.as_ref().unwrap().chunks;
+                was.iter().zip(v.now()).all(|(a, b)| a.uvs == b.uvs)
+            })
+        };
+        uv.update(cx, |u, cx| {
+            u.selected = (0..3).map(|v| (0, v)).collect();
+            u.set_turning(cx);
+        });
+        let sheet = cx.debug_bounds("uv-sheet").expect("the UV editor");
+        let (from, none) = (sheet.origin + point(px(12.), px(12.)), Modifiers::default());
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        let to = from + point(px(90.), px(60.));
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
+        assert!(!plain(cx));
+        cx.simulate_mouse_move(to, None, none);
+        rest(cx);
+        assert!(plain(cx));
+
+        // The keys go to the model after that, so Ctrl+Z works.
+        let focus = view.read_with(cx, |v, _| v.screen.focus.clone());
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+
+        // Its corners are not those of the next model, and that has no weights to paint.
+        assert_eq!(uv.read_with(cx, |u, _| u.selected.len()), 3);
+        view.update(cx, |v, cx| {
+            v.show(man, cx);
+            v.set_does(Does::Weights, cx);
+            assert!(v.does == Does::Weights);
+        });
+        rest(cx);
+        assert_eq!(uv.read_with(cx, |u, _| u.selected.len()), 0);
+        view.update(cx, |v, cx| {
+            v.show(other, cx);
+            assert!(v.does != Does::Weights);
+        });
     }
 
     #[gpui_kit::test]

@@ -85,6 +85,10 @@ pub struct AnimPage {
     pub beside: Beside,
     /// What is chosen of what the character wears.
     pub mount: Option<usize>,
+    /// The clip the list was last scrolled to.
+    revealed: Option<(String, bool)>,
+    /// The time line is dragged along.
+    scrubs: bool,
     list_width: f32,
     sizing: Option<(f32, f32)>,
     line: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -130,6 +134,8 @@ impl AnimPage {
             fields: Fields::default(),
             beside: Beside::Clip,
             mount: None,
+            revealed: None,
+            scrubs: false,
             list_width: storage::get_f32(LIST_KEY, LIST_WIDTH),
             sizing: None,
             line: Rc::default(),
@@ -287,6 +293,15 @@ impl AnimPage {
             .cloned()
             .collect();
         let on = v.playing.as_ref().map(|c| (c.name.clone(), c.own));
+        if self.revealed != on {
+            let is = |c: &&map_editor::zipper::motion::Named| {
+                on.as_ref().is_some_and(|o| o.0 == c.name && o.1 == c.own)
+            };
+            if let Some(i) = rows.iter().position(|c| is(&c)) {
+                self.list.scroll_to_item(i, ScrollStrategy::Center);
+            }
+            self.revealed = on.clone();
+        }
         let weak = cx.entity().downgrade();
         let chips = starts.into_iter().filter(|s| s.1 >= COMMON).map(|(s, _)| {
             let on = self.prefix.as_ref() == Some(&s);
@@ -628,6 +643,7 @@ impl AnimPage {
         let line = self.line.clone();
         let track = div()
             .id("anim-time")
+            .debug_selector(|| "anim-time".into())
             .relative()
             .flex_1()
             .min_w(px(80.))
@@ -636,14 +652,11 @@ impl AnimPage {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &gpui_kit::MouseDownEvent, _, cx| {
-                    this.scrub(e.position.x, cx)
+                    this.scrubs = true;
+                    this.scrub(e.position.x, cx);
+                    cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                if e.pressed_button == Some(MouseButton::Left) {
-                    this.scrub(e.position.x, cx);
-                }
-            }))
             .child(
                 canvas(move |b, _, _| line.set(Some(b)), |_, _, _, _| {})
                     .absolute()
@@ -871,6 +884,24 @@ impl Render for AnimPage {
                         }
                         cx.notify();
                     }))
+                })
+                .when(self.scrubs, |d| {
+                    // Wherever the mouse goes until it is let go.
+                    d.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            this.scrub(e.position.x, cx);
+                        } else {
+                            this.scrubs = false;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.scrubs = false;
+                            cx.notify();
+                        }),
+                    )
                 })
                 .children(self.list(cx))
                 .child(sash)

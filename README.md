@@ -30,7 +30,8 @@ time: starting it again opens the files in the one that is open.
   with their number, and each click goes on to the next.
 - **Models**: double-click a prop, or Open Models…. 1 to 5 choose what a click takes (the model, a drawing, a batch,
   vertices, faces); it is moved, turned and scaled as on the map, extruded, inset (I), copied, mirrored and added to
-  with shapes or an OBJ. The UV editor is under it. P paints the model's colours, T its texture; textures are
+  with shapes or an OBJ. The UV editor is under it. P paints the model's colours, T its texture, B what of a character
+  follows a bone; [ and ] size the brush, and Ctrl+click takes the colour under it. Textures are
   replaced, added, imported and exported as PNG, and palettes changed colour by colour.
 - **Animations** and characters: Open Animations….
 - **Discs**: Open Disc or Asset File… browses an image down to its records. Save to a New Disc Image writes a copy of the
