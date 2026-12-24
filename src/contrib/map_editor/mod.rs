@@ -1129,6 +1129,13 @@ mod tests {
         assert_eq!(points(cx), starts);
         assert_eq!(places(cx)[1], [70., props[1][1], props[1][2]]);
 
+        // After a click on a panel the keys still are the view's.
+        let panel = field.origin + point(px(4.), px(-60.));
+        cx.simulate_click(panel, Modifiers::default());
+        cx.simulate_keystrokes("ctrl-z");
+        rest(cx);
+        assert_eq!(places(cx), props);
+
         // Shift takes the rows between, Ctrl one more or less.
         let count = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.selected.len());
         row(cx, 0, Modifiers::default());

@@ -230,6 +230,7 @@ type Pictures = Mutex<HashMap<(String, Option<String>), Option<Arc<Picture>>>>;
 struct Index {
     items: OnceLock<HashMap<Target, usize>>,
     instances: OnceLock<HashMap<At, usize>>,
+    floors: OnceLock<Floors>,
 }
 
 pub struct Scene {
@@ -603,6 +604,38 @@ pub struct Ground {
 impl Scene {
     /// The first surface of the world and the props under a place, without the items in `skip`.
     pub fn ground(&self, at: Vec3, skip: &HashSet<usize>) -> Option<Ground> {
+        let floors = self.index.floors.get_or_init(|| Floors::of(self));
+        let near = floors.near.get(&square([at[0], at[2]]));
+        let mut best: Option<(Ground, [u32; 3])> = None;
+        for of in near.into_iter().flatten().chain(&floors.wide) {
+            let [n_item, part, t] = of.map(|v| v as usize);
+            if skip.contains(&n_item) {
+                continue;
+            }
+            let item = &self.items[n_item];
+            let part = &item.mesh.parts[part];
+            let place = |i: u16| apply(&item.matrix, part.vertices[i as usize].position);
+            let [a, b, c] = part.triangles[t].corners.map(place);
+            let Some(y) = height_on([a, b, c], at[0], at[2]) else {
+                continue;
+            };
+            // Of two as high, the first.
+            let is_better = |(g, o): &(Ground, [u32; 3])| y > g.y || (y == g.y && of < o);
+            if y > at[1] || !best.as_ref().is_none_or(is_better) {
+                continue;
+            }
+            let n = cross(sub(b, a), sub(c, a));
+            let long = length(n).copysign(n[1]);
+            let normal = n.map(|v| v / long);
+            let item = n_item;
+            best = Some((Ground { y, normal, item }, *of));
+        }
+        best.map(|b| b.0)
+    }
+
+    /// The same without the index.
+    #[cfg(test)]
+    pub fn ground_of_all(&self, at: Vec3, skip: &HashSet<usize>) -> Option<Ground> {
         let mut best: Option<Ground> = None;
         for (n_item, item) in self.items.iter().enumerate() {
             if !matches!(item.layer, Layer::World | Layer::Props) || skip.contains(&n_item) {
@@ -634,6 +667,58 @@ impl Scene {
             }
         }
         best
+    }
+}
+
+/// How wide the squares of [`Floors`] are.
+const SQUARE: f32 = 32.;
+/// A triangle over more squares than this is looked at everywhere.
+const WIDE: i64 = 64;
+
+/// What there is to stand on, by where it is: the place of the item, the part in it and the triangle in that.
+#[derive(Default)]
+struct Floors {
+    near: HashMap<[i32; 2], Vec<[u32; 3]>>,
+    wide: Vec<[u32; 3]>,
+}
+
+fn square(at: [f32; 2]) -> [i32; 2] {
+    at.map(|v| (v / SQUARE).floor() as i32)
+}
+
+impl Floors {
+    fn of(scene: &Scene) -> Self {
+        let mut out = Self::default();
+        let all = scene.items.iter().enumerate();
+        for (n, item) in all.filter(|i| matches!(i.1.layer, Layer::World | Layer::Props)) {
+            let parts = item.mesh.parts.iter().enumerate();
+            for (p, part) in parts.filter(|p| !p.1.sky) {
+                let places = part
+                    .vertices
+                    .iter()
+                    .map(|v| apply(&item.matrix, v.position));
+                let places: Vec<Vec3> = places.collect();
+                for (t, triangle) in part.triangles.iter().enumerate() {
+                    let c = triangle.corners.map(|i| places[i as usize]);
+                    let end = |f: fn(f32, f32) -> f32| {
+                        square([0, 2].map(|k| f(f(c[0][k], c[1][k]), c[2][k])))
+                    };
+                    let (low, high) = (end(f32::min), end(f32::max));
+                    let of = [n, p, t].map(|v| v as u32);
+                    let count = |k: usize| i64::from(high[k]) - i64::from(low[k]) + 1;
+                    if count(0).saturating_mul(count(1)) > WIDE {
+                        out.wide.push(of);
+                        continue;
+                    }
+                    for x in low[0]..=high[0] {
+                        for z in low[1]..=high[1] {
+                            out.near.entry([x, z]).or_default().push(of);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
