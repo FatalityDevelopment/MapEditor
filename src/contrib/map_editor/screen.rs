@@ -363,6 +363,20 @@ pub fn watch<T: Viewed>(cx: &mut Context<T>) {
     .detach();
 }
 
+/// What a page is focused by: its view once that is there, so that the keys are the view's after a click on a panel
+/// too. What had the keys until then hands them on.
+pub fn page_focus(
+    own: &FocusHandle,
+    now: FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> FocusHandle {
+    if now != *own && own.is_focused(window) {
+        now.focus(window, cx);
+    }
+    now
+}
+
 /// The view, for what is over it to be added.
 pub fn surface<T: Viewed>(
     this: &mut T,
