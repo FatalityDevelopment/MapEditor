@@ -432,7 +432,8 @@ impl ModelView {
         let all = || work.vertices(&work.all(Level::Object, &self.hidden));
         let own = work.bounds(&work.vertices(&self.selected));
         if let Some([low, high]) = own.or_else(|| work.bounds(&all())) {
-            self.screen.camera.frame(low, high);
+            let size = self.screen.size();
+            self.screen.camera.frame_in(low, high, size);
         }
         self.redraw(cx);
     }

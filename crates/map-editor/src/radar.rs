@@ -63,7 +63,8 @@ impl Mark {
 pub enum Of {
     /// By its name.
     Point(String),
-    Objective,
+    /// By its name in the tables.
+    Objective(String),
     /// By its row.
     Action(usize),
 }
@@ -344,7 +345,7 @@ pub fn objectives(tables: &Value) -> Vec<Blip> {
         let title = tables["texts"][name].as_str().unwrap_or(name);
         Some(Blip {
             mark: Mark::Objective,
-            of: Of::Objective,
+            of: Of::Objective(name.to_owned()),
             x: at(0)?,
             z: at(1)?,
             color: 0xffd23e,

@@ -15,6 +15,7 @@ use map_editor::{
     gizmo::{self, Gizmo, Handle, Steps, Tool},
     guest::Outline,
     matrix::{Matrix, Vec3, axes_of, compose, multiply, position_of},
+    prefabs,
     radar::{Blip, Of},
     render::{Camera, Light, Line, Shading, View},
     scene::{Layer, Mesh, PIN, Scene, Target},
@@ -24,15 +25,21 @@ use map_editor::{
 use super::{
     maps::Map,
     screen::{self, CLICK, Glide, OUTLINE, Screen, Viewed},
-    things::{Options, Pick, Pivot, Placing, Snap, Stroke},
+    things::{Options, Pick, Pivot, Placing, Snap, Stroke, part_of},
 };
+use serde_json::json;
+
 use crate::{
+    base::storage,
     platform::{configuration, notifications},
     theme,
 };
 
 pub const CHANNEL: &str = "Map Editor";
 const LABELS: usize = 150;
+/// How the map is shown, as the user had it last.
+const KEPT: &str = "mapEditor.view";
+const SNAPS: [Snap; 4] = [Snap::Off, Snap::Grid, Snap::Surface, Snap::Corner];
 /// How far off the names of points are still shown.
 const NAMED: f32 = 1200.;
 /// How tall the pins of points are at least, on the screen, and how many times their size that may make them.
@@ -67,6 +74,8 @@ pub enum Mode {
     Measure(Vec<Vec3>),
 }
 
+/// Meshes and where they stand.
+type Stood = Vec<(Arc<Mesh>, Matrix)>;
 /// Things with their items and where they stand.
 type Things = Vec<(Pick, usize, Matrix)>;
 
@@ -123,7 +132,8 @@ pub struct Viewport {
     pub weapons: bool,
     /// Where the mouse is over the map, and the way up there.
     under: Option<(Vec3, Vec3)>,
-    ghost: Option<(String, Arc<map_editor::scene::Mesh>)>,
+    /// The meshes of what is about to be placed, and where they stand in it.
+    ghost: Option<(Placing, Stood)>,
     press: Option<Press>,
     pub hover: Option<Handle>,
     /// Where dragged things were let go, until the scene has them there.
@@ -183,6 +193,7 @@ impl Viewport {
             hover: None,
             settling: HashMap::new(),
         };
+        this.recall();
         this.frame_once(cx);
         this
     }
@@ -201,7 +212,8 @@ impl Viewport {
             fov,
             ..Camera::framing([0.; 3], [1.; 3])
         };
-        self.screen.camera.frame(scene.min, scene.max);
+        let size = self.screen.size();
+        self.screen.camera.frame_in(scene.min, scene.max, size);
         if self.framed.is_some() {
             // What was selected and hidden is in the other place.
             self.selected.clear();
@@ -256,13 +268,15 @@ impl Viewport {
         if min[0] > max[0] {
             return self.frame_all(cx);
         }
-        self.screen.camera.frame(min, max);
+        let size = self.screen.size();
+        self.screen.camera.frame_in(min, max, size);
         self.redraw(cx);
     }
 
     pub fn frame_all(&mut self, cx: &mut Context<Self>) {
         let Some(scene) = self.scene(cx) else { return };
-        self.screen.camera.frame(scene.min, scene.max);
+        let size = self.screen.size();
+        self.screen.camera.frame_in(scene.min, scene.max, size);
         self.redraw(cx);
     }
 
@@ -319,7 +333,7 @@ impl Viewport {
                     Some(position_of(&s.items[i].matrix))
                 });
             }
-            Of::Objective => cx.emit(Go::Mission),
+            Of::Objective(name) => cx.emit(Go::Mission(name.clone())),
             Of::Action(row) => {
                 let notes = self.map.read(cx).notes.clone();
                 let marks = notes.iter().flat_map(|n| &n.action_marks);
@@ -330,6 +344,74 @@ impl Viewport {
         match at {
             Some(at) => self.show_place(at, 150., cx),
             None => self.go_to(blip.x, blip.z, cx),
+        }
+    }
+
+    /// Whether a place is in the view.
+    pub fn is_seen(&self, at: Vec3) -> bool {
+        let size = self.screen.size();
+        let [w, h] = size.map(|v| v as f32);
+        let on = self.screen.camera.project(at, size);
+        on.is_some_and(|[x, y, _]| x > 0. && y > 0. && x < w && y < h)
+    }
+
+    /// The place in the middle of the view.
+    pub fn middle(&self) -> Vec3 {
+        let [w, h] = self.screen.size().map(|v| v as f32 / 2.);
+        self.screen.around([w, h], AHEAD)
+    }
+
+    /// Keeps how the map is shown and what drags keep to, for the next one that is opened.
+    pub fn remember(&self) {
+        let place = |on: bool, i: usize| on.then_some(i);
+        let shading = Shading::ALL.iter().enumerate();
+        let light = Light::ALL.iter().enumerate();
+        let layers = Layer::ALL.iter().filter(|l| self.hidden.contains(l));
+        let snap = SNAPS.iter().position(|s| *s == self.snap);
+        let kept = json!({
+            "hidden": layers.map(|l| l.name()).collect::<Vec<_>>(),
+            "shading": shading.filter_map(|(i, s)| place(s.0 == self.shading, i)).next(),
+            "light": light.filter_map(|(i, l)| place(l.0 == self.light, i)).next(),
+            "snap": snap, "grid": self.grid, "angle": self.angle, "local": self.local,
+            "marks": self.marks, "paths": self.paths, "regions": self.regions,
+            "people": self.people, "gear": self.gear, "weapons": self.weapons,
+        });
+        storage::set(KEPT, kept);
+    }
+
+    fn recall(&mut self) {
+        let Some(kept) = storage::get(KEPT) else {
+            return;
+        };
+        let at = |key: &str| kept[key].as_u64().map(|i| i as usize);
+        if let Some(hidden) = kept["hidden"].as_array() {
+            let has = |l: &Layer| hidden.iter().any(|h| h == l.name());
+            self.hidden = Layer::ALL.into_iter().filter(has).collect();
+        }
+        if let Some(s) = at("shading").and_then(|i| Shading::ALL.get(i)) {
+            self.shading = s.0;
+        }
+        if let Some(l) = at("light").and_then(|i| Light::ALL.get(i)) {
+            self.light = l.0;
+        }
+        if let Some(s) = at("snap").and_then(|i| SNAPS.get(i)) {
+            self.snap = *s;
+        }
+        for (key, to) in [("grid", &mut self.grid), ("angle", &mut self.angle)] {
+            if let Some(v) = kept[key].as_f64().filter(|v| *v > 0.) {
+                *to = v as f32;
+            }
+        }
+        for (key, to) in [
+            ("local", &mut self.local),
+            ("marks", &mut self.marks),
+            ("paths", &mut self.paths),
+            ("regions", &mut self.regions),
+            ("people", &mut self.people),
+            ("gear", &mut self.gear),
+            ("weapons", &mut self.weapons),
+        ] {
+            *to = kept[key].as_bool().unwrap_or(*to);
         }
     }
 
@@ -713,9 +795,7 @@ impl Viewport {
         };
         let mut out = Vec::new();
         for f in &notes.crowd.figures {
-            let on =
-                |i: &map_editor::scene::Item| matches!(i.target, Target::Point(p) if p == f.point);
-            let Some(i) = scene.items.iter().position(on) else {
+            let Some(i) = scene.item(&Target::Point(f.point)) else {
                 continue;
             };
             if self
@@ -740,48 +820,65 @@ impl Viewport {
         out
     }
 
-    /// What is about to be placed, and what the brush has painted.
-    fn ghosts(&self) -> Vec<(Arc<map_editor::scene::Mesh>, Matrix)> {
-        let model = match &self.mode {
-            Mode::Place(Placing::Model(m)) | Mode::Brush(m) => m,
-            _ => return Vec::new(),
-        };
-        let Some((_, mesh)) = self.ghost.as_ref().filter(|(m, _)| m == model) else {
-            return Vec::new();
-        };
-        let painted = self
-            .stroke
-            .iter()
-            .flat_map(|s| &s.new)
-            .map(|m| (mesh.clone(), *m));
-        let mut out: Vec<_> = painted.collect();
-        if let (Mode::Place(_), Some((at, normal)), None) = (&self.mode, self.under, &self.press) {
-            let o = self.options;
-            let mut m = compose([0.; 3], o.yaw, o.scale[0]);
-            if o.lean {
-                m = multiply(&arrange::lean(normal), &m);
-            }
-            m[12..15].copy_from_slice(&at);
-            out.push((mesh.clone(), m));
+    /// What a click or the brush places now.
+    fn placing(&self) -> Option<Placing> {
+        match &self.mode {
+            Mode::Place(what) => Some(what.clone()),
+            Mode::Brush(model) => Some(Placing::Model(model.clone())),
+            _ => None,
         }
-        out
     }
 
-    /// Has the mesh of the model about to be placed ready.
-    fn ready_ghost(&mut self, cx: &App) {
-        let model = match &self.mode {
-            Mode::Place(Placing::Model(m)) | Mode::Brush(m) => m,
-            _ => return,
+    /// What is about to be placed, and what the brush has painted.
+    fn ghosts(&self) -> Stood {
+        let Some(what) = self.placing() else {
+            return Vec::new();
         };
-        if self.ghost.as_ref().is_some_and(|(m, _)| m == model) {
+        let Some((_, parts)) = self.ghost.as_ref().filter(|(w, _)| *w == what) else {
+            return Vec::new();
+        };
+        let mut at: Vec<Matrix> = self.stroke.iter().flat_map(|s| s.new.clone()).collect();
+        if let (Mode::Place(_), Some((place, normal)), None) = (&self.mode, self.under, &self.press)
+        {
+            let o = self.options;
+            let mut m = match what {
+                Placing::Model(_) => compose([0.; 3], o.yaw, o.scale[0]),
+                Placing::Prefab(_) => compose([0.; 3], o.yaw, 1.),
+            };
+            if o.lean && matches!(what, Placing::Model(_)) {
+                m = multiply(&arrange::lean(normal), &m);
+            }
+            m[12..15].copy_from_slice(&place);
+            at.push(m);
+        }
+        let one = |m: &Matrix| {
+            let m = *m;
+            parts
+                .iter()
+                .map(move |(mesh, own)| (mesh.clone(), multiply(&m, own)))
+        };
+        at.iter().flat_map(one).collect()
+    }
+
+    /// Has the meshes of what is about to be placed ready.
+    fn ready_ghost(&mut self, cx: &App) {
+        let Some(what) = self.placing() else { return };
+        if self.ghost.as_ref().is_some_and(|(w, _)| *w == what) {
             return;
         }
         let map = self.map.read(cx);
         let p = &map.session.package;
-        let mesh = p.resolve(model).zip(map.scene.as_ref());
-        self.ghost = mesh
-            .and_then(|(m, s)| s.mesh(p, m))
-            .map(|mesh| (model.clone(), mesh));
+        let Some(scene) = &map.scene else { return };
+        let parts = match &what {
+            Placing::Model(model) => vec![(model.clone(), compose([0.; 3], 0., 1.))],
+            Placing::Prefab(name) => {
+                let dir = map.session.prefabs.as_ref();
+                let ops = dir.and_then(|d| prefabs::edits(d, name, [0.; 3], 0.).ok());
+                ops.iter().flatten().filter_map(part_of).collect()
+            }
+        };
+        let mesh = |(model, m): (String, Matrix)| Some((scene.mesh(p, p.resolve(&model)?)?, m));
+        self.ghost = Some((what, parts.into_iter().filter_map(mesh).collect()));
     }
 
     /// The names of the points in sight, the nearest first, none over another.
@@ -1025,8 +1122,21 @@ impl Viewed for Viewport {
                     self.paste(cx);
                     Ok(String::new())
                 }
-                "a" if m.shift => {
-                    self.select_same(cx);
+                "a" => {
+                    match m.shift {
+                        true => self.select_same(cx),
+                        false => self.select_all(cx),
+                    }
+                    Ok(String::new())
+                }
+                "left" | "right" | "up" | "down" | "pageup" | "pagedown" => {
+                    let on = |more: &str, less: &str| (key == more) as i32 - (key == less) as i32;
+                    let [right, ahead, up] = [
+                        on("right", "left"),
+                        on("up", "down"),
+                        on("pageup", "pagedown"),
+                    ];
+                    self.nudge(right as f32, ahead as f32, up as f32, cx);
                     Ok(String::new())
                 }
                 _ => return,
@@ -1053,6 +1163,7 @@ impl Viewed for Viewport {
                 let all = Shading::ALL.map(|s| s.0);
                 let i = all.iter().position(|s| *s == self.shading).unwrap_or(0);
                 self.shading = all[(i + 1) % all.len()];
+                self.remember();
                 self.redraw(cx);
             }
             "delete" | "x" => self.delete(cx),
@@ -1120,7 +1231,8 @@ impl Marks {
 /// A mark was clicked: the page shows what it is of.
 pub enum Go {
     Action(usize),
-    Mission,
+    /// To the objective of this name.
+    Mission(String),
 }
 
 impl gpui_kit::EventEmitter<Go> for Viewport {}
@@ -1273,10 +1385,17 @@ impl Viewport {
                     this.screen.focus.clone().focus(window, cx);
                     let mark = m.next(this.marked);
                     this.marked = Some(mark);
-                    cx.emit(match mark {
-                        Mark::Action(row) => Go::Action(row),
-                        Mark::Objective(_) => Go::Mission,
-                    });
+                    match mark {
+                        Mark::Action(row) => cx.emit(Go::Action(row)),
+                        Mark::Objective(i) => {
+                            let notes = this.map.read(cx).notes.clone();
+                            if let Some(Of::Objective(name)) =
+                                notes.and_then(|n| Some(n.objectives.get(i)?.0.of.clone()))
+                            {
+                                cx.emit(Go::Mission(name));
+                            }
+                        }
+                    }
                 }))
         });
         div()
