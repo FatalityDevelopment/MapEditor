@@ -72,9 +72,16 @@ impl Camera {
 
     /// Moves back from the box's middle until all of it is seen.
     pub fn frame(&mut self, min: Vec3, max: Vec3) {
+        self.frame_in(min, max, [1, 1]);
+    }
+
+    /// The same for a picture of this size: one that is higher than wide sees less to its sides.
+    pub fn frame_in(&mut self, min: Vec3, max: Vec3, size: [usize; 2]) {
         let middle: Vec3 = std::array::from_fn(|k| (min[k] + max[k]) / 2.);
         let radius = length(sub(max, middle)).max(1.);
-        let away = radius / (self.fov.to_radians() / 2.).sin();
+        let narrow = (size[0] as f32 / size[1].max(1) as f32).clamp(0.05, 1.);
+        let half = ((self.fov.to_radians() / 2.).tan() * narrow).atan();
+        let away = radius / half.sin();
         let f = self.forward();
         self.eye = std::array::from_fn(|k| middle[k] - f[k] * away);
     }

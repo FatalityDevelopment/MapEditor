@@ -1036,6 +1036,12 @@ mod tests {
             ))
         });
         assert_eq!(view.read_with(cx, |v, _| v.selected.clone()), selected);
+        // That of an action is open even though something else is selected.
+        view.update(cx, |_, cx| cx.emit(viewport::Go::Action(0)));
+        rest(cx);
+        page.read_with(cx, |p, _| {
+            assert!(p.beside == page::Beside::Actions && p.action == Some(0))
+        });
 
         // The picture of the map follows an edit of what stands on it.
         let plan = map.read_with(cx, |m, _| m.plan.as_ref().unwrap().stamp);
@@ -1051,6 +1057,154 @@ mod tests {
             map.read_with(cx, |m, _| m.plan.as_ref().unwrap().stamp),
             plan
         );
+    }
+
+    #[gpui_kit::test]
+    fn what_is_typed_is_done_to_what_it_was_typed_for(cx: &mut TestAppContext) {
+        start(cx);
+        let folder = Folder::new("studio-typed");
+        let path = folder.zdb();
+        let (page, cx) = cx.add_window_view(|window, cx| page::MapPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1300.), px(800.)));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        // Only the active window tells an input that it was left.
+        cx.update(|window, _| window.activate_window());
+        rest(cx);
+        let map = cx.update(|_, cx| maps::list(cx)[0].clone());
+        let view = page.read_with(cx, |p, _| p.view().unwrap());
+        let places = |cx: &mut VisualTestContext| {
+            map.read_with(cx, |m, _| -> Vec<[f32; 3]> {
+                let all = m.session.package.instances().unwrap();
+                all[1..].iter().map(|i| position_of(&i.matrix)).collect()
+            })
+        };
+        let row = |cx: &mut VisualTestContext, i: usize, with: Modifiers| {
+            let names = ["map-row-0", "map-row-1", "map-row-2", "map-row-3"];
+            let at = cx.debug_bounds(names[i]).expect("a row").center();
+            cx.simulate_click(at, with);
+            rest(cx);
+        };
+        let before = places(cx);
+        row(cx, 0, Modifiers::default());
+        // Its X, and then the other crate is clicked without Enter.
+        let field = cx.debug_bounds("field-X, Y, Z").expect("its place");
+        let at = field.origin + point(px(100.), field.size.height / 2.);
+        cx.simulate_click(at, Modifiers::default());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("50");
+        row(cx, 1, Modifiers::default());
+        let after = places(cx);
+        assert_eq!(after[0], [50., before[0][1], before[0][2]]);
+        assert_eq!(after[1..], before[1..]);
+
+        // The same when a start is clicked on the minimap, which selects it at once.
+        row(cx, 1, Modifiers::default());
+        let field = cx.debug_bounds("field-X, Y, Z").expect("its place");
+        let at = field.origin + point(px(100.), field.size.height / 2.);
+        cx.simulate_click(at, Modifiers::default());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("70");
+        let points = |cx: &mut VisualTestContext| {
+            map.read_with(cx, |m, _| -> Vec<[f32; 2]> {
+                let all = m.session.package.points();
+                all.iter().map(|p| [p.x, p.z]).collect()
+            })
+        };
+        let (props, starts) = (places(cx), points(cx));
+        let minimap = page.read_with(cx, |p, _| p.minimap());
+        let [x, y] = minimap.read_with(cx, |m, cx| {
+            m.dial(cx).unwrap().at(starts[0][0], starts[0][1], 100.)
+        });
+        let middle = cx.debug_bounds("map-minimap").unwrap().center();
+        cx.simulate_click(middle + point(px(x), px(y)), Modifiers::default());
+        rest(cx);
+        assert!(view.read_with(cx, |v, _| matches!(
+            v.selected[..],
+            [things::Pick::Point(_)]
+        )));
+        assert_eq!(points(cx), starts);
+        assert_eq!(places(cx)[1], [70., props[1][1], props[1][2]]);
+
+        // Shift takes the rows between, Ctrl one more or less.
+        let count = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.selected.len());
+        row(cx, 0, Modifiers::default());
+        row(cx, 2, Modifiers::shift());
+        assert_eq!(count(cx), 3);
+        row(cx, 1, Modifiers::control());
+        assert_eq!(count(cx), 2);
+
+        // A step of the grid there and back, before the scene knows of the first.
+        let before = places(cx);
+        row(cx, 0, Modifiers::default());
+        view.update(cx, |v, cx| {
+            v.screen.camera.yaw = 80.;
+            v.nudge(0., 1., 0., cx);
+        });
+        assert_eq!(places(cx)[0][0], before[0][0] - 4.);
+        view.update(cx, |v, cx| v.nudge(0., -1., 0., cx));
+        rest(cx);
+        assert_eq!(places(cx), before);
+
+        // Everything is selected, copied with its points, and pasted where the camera looks.
+        let all = |cx: &mut VisualTestContext| {
+            let points = map.read_with(cx, |m, _| m.session.package.points().len());
+            (places(cx).len(), points)
+        };
+        let had = all(cx);
+        view.update_in(cx, |v, window, cx| v.screen.focus.clone().focus(window, cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        assert_eq!(count(cx), had.0 + had.1);
+        view.update(cx, |v, cx| {
+            v.screen.camera = map_editor::render::Camera {
+                eye: [60., 40., 90.],
+                pitch: -80.,
+                yaw: 0.,
+                fov: 20.,
+            };
+            screen::Viewed::redraw(v, cx);
+        });
+        rest(cx);
+        cx.simulate_keystrokes("ctrl-v");
+        rest(cx);
+        assert_eq!(all(cx), (had.0 * 2, had.1 * 2));
+        assert_eq!(count(cx), had.0 + had.1);
+        view.read_with(cx, |v, cx| {
+            let at = v.selected_places(cx);
+            let mean = |k: usize| at.iter().map(|p| p[k]).sum::<f32>() / at.len() as f32;
+            let to = [mean(0) - 60., mean(1) - 83.];
+            assert!(to.iter().all(|d| d.abs() < 40.), "{to:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_map_is_shown_as_it_was_last(cx: &mut TestAppContext) {
+        use map_editor::{render::Shading, scene::Layer};
+        start(cx);
+        let folder = Folder::new("studio-kept");
+        let path = folder.zdb();
+        cx.update(|cx| maps::open(path, cx, |m, _| assert!(m.is_ok())));
+        cx.run_until_parked();
+        let map = cx.update(|cx| maps::list(cx)[0].clone());
+        let new = |cx: &mut TestAppContext| cx.new(|cx| viewport::Viewport::new(map.clone(), cx));
+        new(cx).update(cx, |v, _| {
+            assert_eq!(v.hidden, [Layer::Sky, Layer::Collision]);
+            (v.hidden, v.shading) = (vec![Layer::Clutter], Shading::Wire);
+            (v.snap, v.grid, v.people) = (things::Snap::Corner, 16., false);
+            v.remember();
+        });
+        new(cx).update(cx, |v, _| {
+            assert_eq!(v.hidden, [Layer::Clutter]);
+            assert_eq!(v.shading, Shading::Wire);
+            assert_eq!(
+                (v.snap, v.grid, v.people),
+                (things::Snap::Corner, 16., false)
+            );
+        });
+        crate::base::storage::set("mapEditor.view", Value::Null);
     }
 
     #[gpui_kit::test]

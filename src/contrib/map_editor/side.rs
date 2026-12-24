@@ -1,7 +1,7 @@
 //! The panels on the right of the map: what is selected, what is about to be placed, the map's actions, its mission
 //! and the edits made.
 
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 
 use gpui_kit::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -131,8 +131,8 @@ impl MapPage {
                 self.one(&pick, target, m, &scene, view, window, cx)
             }
             many => {
-                let count = many.len();
-                self.several(count, view, window, cx)
+                let of = many.iter().map(|t| t.0.clone()).collect();
+                self.several(of, view, window, cx)
             }
         };
         if things.iter().any(|t| matches!(t.0, Pick::Placed { .. })) {
@@ -205,9 +205,11 @@ impl MapPage {
         let key = |what: &str| format!("item/{pick:?}/{what}");
         let numbers = Viewport::numbers(&m);
         let edit = |f: fn(&mut Viewport, f32, [f32; 5], &mut Context<Viewport>)| {
-            let view = view.clone();
+            let (view, of) = (view.clone(), [pick.clone()]);
             move |v: f32, _: &mut Window, cx: &mut App| {
-                view.update(cx, |w, cx| f(w, v, numbers, cx))
+                view.update(cx, |w, cx| {
+                    w.with_picks(&of, cx, |w, cx| f(w, v, numbers, cx))
+                })
             }
         };
         match target {
@@ -305,8 +307,13 @@ impl MapPage {
                         op[field] = v.clone();
                         view.update(cx, |w, cx| {
                             if w.edit(&op, cx).is_some() && field == "newName" {
-                                let name = v.as_str().unwrap_or_default().to_owned();
-                                w.select(vec![Pick::Point(name)], cx);
+                                let new = v.as_str().unwrap_or_default();
+                                // Something else may be selected by now.
+                                for p in &mut w.selected {
+                                    if *p == Pick::Point(name.clone()) {
+                                        *p = Pick::Point(new.to_owned());
+                                    }
+                                }
                             }
                         });
                     }
@@ -361,16 +368,18 @@ impl MapPage {
 
     fn several(
         &mut self,
-        count: usize,
+        of: Rc<[Pick]>,
         view: &Entity<Viewport>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut out: Vec<AnyElement> = Vec::new();
-        out.push(page::section_title(format!("{count} things")).into_any_element());
+        out.push(page::section_title(format!("{} things", of.len())).into_any_element());
         let edit = |f: fn(&mut Viewport, f32, &mut Context<Viewport>)| {
-            let view = view.clone();
-            move |v: f32, _: &mut Window, cx: &mut App| view.update(cx, |w, cx| f(w, v, cx))
+            let (view, of) = (view.clone(), of.clone());
+            move |v: f32, _: &mut Window, cx: &mut App| {
+                view.update(cx, |w, cx| w.with_picks(&of, cx, |w, cx| f(w, v, cx)))
+            }
         };
         let f = &mut self.fields;
         // They show nothing of what is selected: what is typed is done once.
@@ -1121,6 +1130,20 @@ impl MapPage {
                         )
                     });
                     s = s.child(labeled("X, Z", row(place)));
+                    if let [Some(x), Some(z)] = [0, 1].map(|k| at[k].as_f64()) {
+                        let view = view.clone();
+                        let button = page::tool(
+                            "map-objective-go",
+                            icons::TARGET,
+                            Some("Go to It".into()),
+                            true,
+                            false,
+                        );
+                        let button = button.on_click(move |_, _, cx| {
+                            view.update(cx, |v, cx| v.go_to(x as f32, z as f32, cx));
+                        });
+                        s = s.child(div().flex().child(button));
+                    }
                 }
                 for (label, key) in [
                     ("Valve", "valve"),

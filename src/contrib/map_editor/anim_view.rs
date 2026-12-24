@@ -723,7 +723,8 @@ impl AnimView {
     pub fn frame_all(&mut self, cx: &mut Context<Self>) {
         if let Some(b) = &self.body {
             let [low, high] = stage::bounds([(&b.posed(&self.bones, None), &IDENTITY)]);
-            self.screen.camera.frame(low, high);
+            let size = self.screen.size();
+            self.screen.camera.frame_in(low, high, size);
         }
         self.redraw(cx);
     }

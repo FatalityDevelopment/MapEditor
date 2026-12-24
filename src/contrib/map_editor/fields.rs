@@ -119,7 +119,10 @@ impl Fields {
 
 /// A name with what it is of beside it.
 pub fn labeled(label: impl Into<SharedString>, field: impl IntoElement) -> Div {
+    let label = label.into();
+    let name = label.clone();
     div()
+        .debug_selector(move || format!("field-{name}"))
         .flex()
         .items_center()
         .gap(px(8.))
