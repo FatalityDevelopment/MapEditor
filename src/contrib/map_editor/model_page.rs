@@ -872,8 +872,9 @@ impl Focusable for ModelPage {
 
 impl Render for ModelPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = screen::page_focus(&self.focus, self.focus_handle(cx), window, cx);
         let root = div()
-            .track_focus(&self.focus)
+            .track_focus(&focus)
             .size_full()
             .flex()
             .flex_col()

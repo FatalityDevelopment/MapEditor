@@ -1087,8 +1087,9 @@ impl Focusable for MapPage {
 
 impl Render for MapPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = screen::page_focus(&self.focus, self.focus_handle(cx), window, cx);
         let root = div()
-            .track_focus(&self.focus)
+            .track_focus(&focus)
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 this.key_down(e, window, cx);
             }))

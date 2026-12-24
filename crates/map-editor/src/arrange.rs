@@ -296,9 +296,98 @@ mod tests {
         assert_eq!(align(&boxes, 0, Align::Spread), [0., 2., 0.]);
     }
 
+    /// Hills of `wide` by `wide` squares, with crates about them.
+    fn hills(name: &str, wide: usize, crates: usize) -> Scene {
+        use crate::scene::{Item, Mesh, Part, Triangle, Vertex};
+        let base = scene(name);
+        let high = |x: usize, z: usize| (x as f32 * 0.7).sin() * 6. + (z as f32 * 0.4).cos() * 9.;
+        let mut parts = Vec::new();
+        for z in 0..wide {
+            for x in (0..wide).step_by(100) {
+                let end = (x + 100).min(wide);
+                let corner = |x: usize, z: usize| Vertex {
+                    position: [x as f32 * 10., high(x, z), z as f32 * 10.],
+                    uv: [0.; 2],
+                    color: [1.; 4],
+                };
+                let vertices: Vec<_> = (x..=end)
+                    .flat_map(|x| [corner(x, z), corner(x, z + 1)])
+                    .collect();
+                let triangles = (0..(end - x) as u16 * 2).map(|i| Triangle {
+                    corners: [i, i + 1, i + 2],
+                    front_only: false,
+                });
+                let mut part = Part {
+                    vertices,
+                    triangles: triangles.collect(),
+                    picture: None,
+                    blend: false,
+                    alpha_test: 0.,
+                    sky: false,
+                    center: [0.; 3],
+                    radius: 0.,
+                };
+                part.bound();
+                parts.push(part);
+            }
+        }
+        let far = wide as f32 * 10.;
+        let world = Mesh {
+            parts,
+            min: [0., -15., 0.],
+            max: [far, 15., far],
+        };
+        let one = &base.items[1];
+        let item = |mesh: std::sync::Arc<Mesh>, matrix, layer, target| Item {
+            mesh,
+            matrix,
+            layer,
+            target,
+        };
+        let flat = compose([0.; 3], 0., 1.);
+        let mut items = vec![item(
+            std::sync::Arc::new(world),
+            flat,
+            Layer::World,
+            Target::Instance(0),
+        )];
+        items.extend((0..crates).map(|n| {
+            // Spread about, some of them on others, turned, and of other sizes.
+            let on = |by: usize| (n * by % 9973) as f32 / 9973. * far;
+            let at = [on(7919), (n % 40) as f32, on(3571)];
+            let m = compose(at, n as f32 * 13., 1. + (n % 5) as f32);
+            item(one.mesh.clone(), m, one.layer, one.target)
+        }));
+        let mut s = base.with(items);
+        s.instances = base.instances;
+        s
+    }
+
+    #[test]
+    fn the_ground_is_found_as_by_looking_at_everything() {
+        let s = hills("hills", 60, 150);
+        let mut chance = Chance(3);
+        let mut found = HashSet::new();
+        for i in 0..1500 {
+            // Half of them on or right by a crate.
+            let by = position_of(&s.items[1 + i % 150].matrix);
+            let mut on = |high: f32, by: f32| match i % 4 {
+                0 | 1 => by + chance.between(-3., 3.),
+                _ => chance.between(-20., high),
+            };
+            let at = [on(620., by[0]), [1e5, 25.][i % 2], on(620., by[2])];
+            let skip = HashSet::from([i % 151]);
+            let all = s.ground_of_all(at, &skip).map(|g| (g.item, g.y, g.normal));
+            let near = s.ground(at, &skip).map(|g| (g.item, g.y, g.normal));
+            assert_eq!(near, all, "{at:?}");
+            found.extend(near.map(|g| g.0));
+        }
+        assert!(found.len() > 20 && found.contains(&0));
+    }
+
     #[test]
     fn finds_the_ground_and_drops_on_it() {
-        let mut s = scene("ground");
+        let s = scene("ground");
         let all = HashSet::new();
         // On the crate, then beside it on the floor.
         let top = s.ground([10.2, 50., 20.3], &all).unwrap();
@@ -308,6 +397,7 @@ mod tests {
             0.
         );
         assert!(s.ground([10., -5., 20.], &all).is_none());
+        let mut s = scene("ground");
         s.items[1].matrix[13] = 30.;
         let m = dropped(&s, 1, &HashSet::from([1])).unwrap();
         assert!(m[13].abs() < 1e-3);

@@ -109,7 +109,9 @@ impl Viewed for SolidView {
         }
         self.screen.fast = m.shift;
         if e.keystroke.key == "f" {
-            self.screen.camera.frame(self.scene.min, self.scene.max);
+            let size = self.screen.size();
+            let (low, high) = (self.scene.min, self.scene.max);
+            self.screen.camera.frame_in(low, high, size);
             self.redraw(cx);
         } else if !screen::hold(self, &e.keystroke.key, cx) {
             return;
