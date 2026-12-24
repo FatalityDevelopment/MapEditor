@@ -190,11 +190,14 @@ impl AnimPage {
         let clip = v.playing.as_ref();
         let mut out = Vec::new();
         if let Some(b) = picked.map(|i| &v.bones()[i]) {
-            let changes = clip.is_some_and(|c| c.own) && b.track.is_some();
+            // While it plays the numbers would change under what is typed.
+            let changes = clip.is_some_and(|c| c.own) && b.track.is_some() && !v.runs;
+            let (bone, frame) = (b.name.clone(), v.frame());
             let title = format!("{} at frame {}", b.name, v.frame());
             let place = position_of(&b.local);
             let turn = angles(motion::turn_of(&b.local));
-            let id = format!("bone/{}", b.name);
+            // A field is of its frame: it is left only after another one is shown.
+            let id = format!("bone/{}/{}", b.name, v.frame());
             let mut s = section(title);
             if changes {
                 for (label, values, turns) in [("Position", place, false), ("Rotation", turn, true)]
@@ -202,6 +205,7 @@ impl AnimPage {
                     let each = (0..3).map(|k| {
                         let view = view.clone();
                         let id = format!("{id}/{label}/{k}");
+                        let bone = bone.clone();
                         self.fields
                             .number(id, values[k], window, cx, move |to, _, cx| {
                                 let mut values = values;
@@ -210,9 +214,10 @@ impl AnimPage {
                                     v.runs = false;
                                     if turns {
                                         let m = motion::worn([0.; 3], values);
-                                        v.set_key(None, Some(motion::turn_of(&m)), cx);
+                                        let turn = Some(motion::turn_of(&m));
+                                        v.set_key_at(&bone, frame, None, turn, cx);
                                     } else {
-                                        v.set_key(Some(values), None, cx);
+                                        v.set_key_at(&bone, frame, Some(values), None, cx);
                                     }
                                 });
                             })

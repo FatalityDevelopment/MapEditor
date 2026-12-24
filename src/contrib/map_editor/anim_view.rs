@@ -267,6 +267,7 @@ impl AnimView {
             let weapon = self.gun.as_ref().map(|g| g.name.clone());
             self.read_weapon(weapon.as_deref(), &p);
         }
+        let was_open = self.playing.is_some();
         if let Some(old) = self.playing.take() {
             // Renamed, made or gone: then the one that is new is the one that is meant.
             let has = |own: bool| {
@@ -283,9 +284,21 @@ impl AnimView {
                 self.read_clip(&c.name, c.own, &p);
             }
         }
+        if was_open && !self.playing.as_ref().is_some_and(|c| c.own) {
+            self.tool = Tool::Select;
+        }
         self.held = None;
         self.pose();
         self.redraw(cx);
+    }
+
+    /// Says what could not be read, unless the view itself does.
+    fn tell(&mut self, cx: &mut Context<Self>) {
+        if self.body.is_some()
+            && let Some(e) = self.problem.take()
+        {
+            notifications::error(cx, e, CHANNEL);
+        }
     }
 
     // ── What is shown ────────────────────────────────────────────────────────
@@ -390,6 +403,7 @@ impl AnimView {
         if !own {
             self.tool = Tool::Select;
         }
+        self.tell(cx);
         self.dress(&p);
         self.pose();
         self.redraw(cx);
@@ -412,6 +426,7 @@ impl AnimView {
         self.shots = Shots::default();
         let p = self.map.read(cx).session.package.clone();
         self.read_weapon(name, &p);
+        self.tell(cx);
         self.redraw(cx);
     }
 
@@ -639,7 +654,23 @@ impl AnimView {
         turn: Option<[f32; 4]>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (Some(bone), Some(clip)) = (self.picked(), &self.playing) else {
+        let Some(bone) = self.picked().map(|b| self.bones[b].name.clone()) else {
+            return false;
+        };
+        self.set_key_at(&bone, self.frame(), place, turn, cx)
+    }
+
+    /// The same for a bone and a frame that need not be those that are shown any more.
+    pub fn set_key_at(
+        &mut self,
+        bone: &str,
+        frame: usize,
+        place: Option<Vec3>,
+        turn: Option<[f32; 4]>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let bone = motion::bone_of(&self.bones, bone);
+        let (Some(bone), Some(clip)) = (bone, &self.playing) else {
             return false;
         };
         let bone = &self.bones[bone];
@@ -648,7 +679,7 @@ impl AnimView {
             return false;
         };
         let mut op = json!({
-            "op": "setAnimationKey", "name": clip.name, "bone": track.name(), "frame": self.frame(),
+            "op": "setAnimationKey", "name": clip.name, "bone": track.name(), "frame": frame,
         });
         if let Some(v) = place {
             op["position"] = json!(v);
@@ -723,7 +754,8 @@ impl AnimView {
     pub fn frame_all(&mut self, cx: &mut Context<Self>) {
         if let Some(b) = &self.body {
             let [low, high] = stage::bounds([(&b.posed(&self.bones, None), &IDENTITY)]);
-            self.screen.camera.frame(low, high);
+            let size = self.screen.size();
+            self.screen.camera.frame_in(low, high, size);
         }
         self.redraw(cx);
     }
@@ -894,6 +926,11 @@ impl Viewed for AnimView {
                 });
                 match hit.filter(|_| !e.modifiers.alt) {
                     Some(_) => {
+                        let b = hit.as_ref().map(|h| &self.bones[h.2]);
+                        if let Some(b) = b.filter(|b| b.track.is_none()) {
+                            let text = format!("This clip does not have {}.", b.name);
+                            return notifications::info(cx, text);
+                        }
                         // A key is at a sample: what is dragged is the bone as it is there.
                         self.set_frame(self.frame() as i64, cx);
                         let (handle, _, bone) = hit.expect("it was hit");
@@ -962,6 +999,7 @@ impl Viewed for AnimView {
                     Steps {
                         grid: 0.25,
                         angle: 15.,
+                        ..Steps::default()
                     }
                 } else {
                     Steps::default()

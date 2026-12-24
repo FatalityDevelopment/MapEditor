@@ -80,6 +80,10 @@ struct Press {
     from: [f32; 2],
     last: [f32; 2],
     moved: bool,
+    /// What the handle has done so far.
+    by: Matrix,
+    /// Where the brush touched last.
+    dabbed: [f32; 2],
 }
 
 pub struct ModelView {
@@ -184,13 +188,26 @@ impl ModelView {
         self.scene = None;
         self.live = None;
         self.press = None;
+        (self.hover, self.under, self.adding) = (None, None, None);
         self.selected = Selection::default();
         self.hidden.clear();
         self.follow_map(cx);
+        if self.does == Does::Weights {
+            // The bones are others, if it has any.
+            let bones = self.skin_bones();
+            match bones.first() {
+                Some(b) if !bones.iter().any(|b| b.0 == self.bone) => self.bone = b.0,
+                Some(_) => {}
+                None => self.does = Does::Change(Tool::Select),
+            }
+        }
         if let Some(work) = &self.work {
             let all = work.all(Level::Object, &HashSet::new());
             if let Some([low, high]) = work.bounds(&work.vertices(&all)) {
+                let (fov, size) = (self.screen.camera.fov, self.screen.size());
                 self.screen.camera = Camera::framing(low, high);
+                self.screen.camera.fov = fov;
+                self.screen.camera.frame_in(low, high, size);
                 // A brush that suits the model.
                 let size = scene::length(scene::sub(high, low));
                 self.brush.radius = (size / 12. * 10.).round().max(1.) / 10.;
@@ -348,6 +365,13 @@ impl ModelView {
         self.redraw(cx);
     }
 
+    /// Shows the model as it is again.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        (self.live, self.painted) = (None, None);
+        self.touch();
+        self.redraw(cx);
+    }
+
     pub fn select(&mut self, s: Selection, cx: &mut Context<Self>) {
         self.selected = s;
         self.redraw(cx);
@@ -432,7 +456,8 @@ impl ModelView {
         let all = || work.vertices(&work.all(Level::Object, &self.hidden));
         let own = work.bounds(&work.vertices(&self.selected));
         if let Some([low, high]) = own.or_else(|| work.bounds(&all())) {
-            self.screen.camera.frame(low, high);
+            let size = self.screen.size();
+            self.screen.camera.frame_in(low, high, size);
         }
         self.redraw(cx);
     }
@@ -484,13 +509,14 @@ impl ModelView {
             }
             _ => None,
         };
+        let before = self.selected.clone();
         if op == "deleteFaces" {
             self.selected = Selection::default();
         }
-        self.edit(
-            json!({ "op": op, "faces": faces, "distance": distance }),
-            cx,
-        );
+        let op = json!({ "op": op, "faces": faces, "distance": distance });
+        if self.edit(op, cx).is_none() {
+            self.selected = before;
+        }
     }
 
     /// Smaller faces inside the selected ones.
@@ -605,14 +631,13 @@ impl ModelView {
         };
         let mut at = self.middle()?;
         if let Some(Press {
-            drag: Drag::Handle(handle, frame, _),
-            last,
-            from,
+            drag: Drag::Handle(_, frame, _),
+            by,
             moved: true,
+            ..
         }) = &self.press
         {
-            let m = self.by(*handle, frame, *from, *last, false);
-            at = map_editor::matrix::apply(&m, frame.at);
+            at = map_editor::matrix::apply(by, frame.at);
         }
         let frame = gizmo::Frame::world(at);
         let (camera, size) = (&self.screen.camera, self.screen.size());
@@ -632,6 +657,7 @@ impl ModelView {
             Steps {
                 grid: self.grid,
                 angle: 15.,
+                scale: 0.1,
             }
         } else {
             Steps::default()
@@ -663,8 +689,86 @@ impl ModelView {
         self.select(work.click(&self.selected, self.level, of, more), cx);
     }
 
-    /// Paints where the mouse is.
-    fn dab(&mut self, at: [f32; 2], press: &mut Press, cx: &mut Context<Self>) {
+    /// Paints from where the brush touched last to where the mouse is, evenly however fast it went.
+    fn brush_to(&mut self, at: [f32; 2], press: &mut Press, cx: &mut Context<Self>) {
+        let place = self.under.or_else(|| self.hit(at).map(|h| h.at));
+        let far = place.map_or(self.ahead(), |p| self.screen.far(p));
+        let step = (self.brush.radius / 4. / self.screen.pixel(far)).max(2.);
+        let from = press.dabbed;
+        let [dx, dy] = [at[0] - from[0], at[1] - from[1]];
+        let count = (dx.hypot(dy) / step).floor();
+        // A small brush that is far behind leaves gaps rather than have the view wait.
+        let (count, part) = match count > 32. {
+            true => (32., 1. / 32.),
+            false => (count, step / dx.hypot(dy).max(1e-6)),
+        };
+        for i in 1..=count as usize {
+            let t = i as f32 * part;
+            press.dabbed = [from[0] + dx * t, from[1] + dy * t];
+            self.dab(press.dabbed, press);
+        }
+        self.under = self.hit(at).map(|h| h.at);
+        if count > 0. {
+            self.show_stroke(press);
+        }
+        cx.notify();
+    }
+
+    /// Shows what a stroke has done to a texture.
+    fn show_stroke(&mut self, press: &Press) {
+        if let Drag::Texture(stroke) = &press.drag {
+            let [w, h] = stroke.size();
+            let rgba = stroke.picture(self.paint, self.brush.color);
+            let picture = Picture::plain(w, h, &rgba);
+            self.painted = Some((stroke.texture.clone(), Arc::new(picture)));
+            self.touch();
+        }
+    }
+
+    /// Why a brush did nothing to what it began on.
+    fn unpainted(&self, from: [f32; 2]) -> Option<String> {
+        let c = &self.work.as_ref()?.chunks[self.hit(from)?.chunk];
+        match self.does {
+            Does::Colors if c.colors.is_none() => {
+                Some("This part has no colours of its own to paint.".into())
+            }
+            Does::Weights => {
+                let mut parts = c.skin.iter().flat_map(|s| s.vertices.iter().flatten());
+                let bone = self.skin_bones().into_iter().find(|b| b.0 == self.bone)?;
+                let has = parts.any(|f| f.bone == bone.0);
+                (!has).then(|| format!("This part has no place for {} to move it.", bone.1))
+            }
+            _ => None,
+        }
+    }
+
+    /// The colour under the mouse, of the texture or the model's own, as the brush would paint it.
+    fn color_at(&self, at: [f32; 2], cx: &App) -> Option<[u8; 3]> {
+        let hit = self.hit(at)?;
+        let c = &self.work.as_ref()?.chunks[hit.chunk];
+        let corners = c.triangles[hit.triangle].map(|v| v as usize);
+        let mix = |of: [f32; 3]| (0..3).map(|i| of[i] * hit.parts[i]).sum::<f32>();
+        if self.does == Does::Colors {
+            let colors = c.colors.as_ref()?;
+            let lit = self.lit.max(0.01);
+            return Some([0, 1, 2].map(|k| {
+                let v = mix(corners.map(|v| f32::from(colors[v][k])));
+                (v / 128. / lit * 255.).round().clamp(0., 255.) as u8
+            }));
+        }
+        let p = self.package(cx);
+        let m = self.model.as_ref()?.find(p)?;
+        let space = p.texture_namespace(&m.namespace);
+        let (t, _) = p.texture(c.texture.as_ref()?, space).ok()?;
+        let [u, v] = [0, 1].map(|k| mix(corners.map(|v| c.uvs[v][k])));
+        let on = |v: f32, size: usize| ((v.rem_euclid(1.) * size as f32) as usize).min(size - 1);
+        let (w, h) = (t.header.width, t.header.height);
+        let i = (on(1. - v, h) * w + on(u, w)) * 4;
+        t.rgba.get(i..i + 3)?.try_into().ok()
+    }
+
+    /// Paints at one place.
+    fn dab(&mut self, at: [f32; 2], press: &mut Press) {
         self.under = self.hit(at).map(|h| h.at);
         let (Some(at), Some(work)) = (self.under, self.work.clone()) else {
             return;
@@ -698,15 +802,9 @@ impl ModelView {
             }
             Drag::Texture(stroke) => {
                 stroke.dab(&work.chunks, at, &self.brush, &self.hidden);
-                let [w, h] = stroke.size();
-                let rgba = stroke.picture(self.paint, self.brush.color);
-                let picture = Picture::plain(w, h, &rgba);
-                self.painted = Some((stroke.texture.clone(), Arc::new(picture)));
-                self.touch();
             }
             _ => {}
         }
-        cx.notify();
     }
 
     /// The texture under the mouse, ready to be painted.
@@ -790,11 +888,11 @@ impl ModelView {
                 ..
             })
         );
-        let shown = match &self.live {
-            Some(l) if dragging => Work::new(l.clone()),
-            _ => Work::new(Vec::new()),
-        };
-        let shown = if dragging { &shown } else { work };
+        // Only these are drawn from it.
+        let needed = matches!(self.level, Level::Face | Level::Vertex) || self.normals;
+        let live = self.live.as_ref().filter(|_| dragging && needed);
+        let live = live.map(|l| Work::new(l.clone()));
+        let shown = live.as_ref().unwrap_or(work);
         if self.level == Level::Face {
             for [a, b] in shown.edges(&self.selected) {
                 out.push(line(lift(a), lift(b), OUTLINE, 2., true));
@@ -839,23 +937,27 @@ impl ModelView {
         if let Some(Press {
             drag: Drag::Handle(handle, frame, _),
             moved: true,
-            from,
-            last,
+            by: m,
+            ..
         }) = &self.press
         {
-            let m = self.by(*handle, frame, *from, *last, false);
-            let to = map_editor::matrix::apply(&m, frame.at);
+            let to = map_editor::matrix::apply(m, frame.at);
             let [x, y, z] = [0, 1, 2].map(|k| to[k] - frame.at[k]);
             return match handle {
-                Handle::Turn(_) => "Turned".into(),
-                Handle::Scale | Handle::Stretch(_) => "Scaled".into(),
+                Handle::Turn(_) => {
+                    let cos = (m[0] + m[5] + m[10] - 1.) / 2.;
+                    let angle = cos.clamp(-1., 1.).acos().to_degrees();
+                    format!("Turned by {angle:.1}°")
+                }
+                Handle::Scale => format!("{:.2} times as large", m[0]),
+                Handle::Stretch(i) => format!("{:.2} times as long", m[i * 5]),
                 _ => format!("Moved by {x:.2}, {y:.2}, {z:.2}"),
             };
         }
         match self.does {
-            Does::Colors => "Drag over the model to paint its colours. Q stops.".into(),
-            Does::Weights => "Drag over the character to paint how much it follows the bone. Q stops.".into(),
-            Does::Texture => "Drag over the model to paint its texture. Q stops.".into(),
+            Does::Colors => "Drag over the model to paint its colours · Ctrl+click: take a colour · [ and ]: size · Q stops".into(),
+            Does::Weights => "Drag over the character to paint how much it follows the bone · [ and ]: size · Q stops".into(),
+            Does::Texture => "Drag over the model to paint its texture · Ctrl+click: take a colour · [ and ]: size · Q stops".into(),
             _ => "Click: select · Shift+drag: several · Drag: go round · Middle: slide · 1 to 5: what is selected"
                 .into(),
         }
@@ -938,6 +1040,12 @@ impl Viewed for ModelView {
             MouseButton::Left if e.modifiers.alt => Drag::Glide(Glide::Orbit(around(self))),
             MouseButton::Left => {
                 let brush = self.hit(at).is_some();
+                if e.modifiers.control && matches!(self.does, Does::Colors | Does::Texture) {
+                    if let Some(c) = self.color_at(at, cx) {
+                        self.brush.color = c;
+                    }
+                    return self.redraw(cx);
+                }
                 let handle = self.gizmo().and_then(|(g, frame)| {
                     let (camera, size) = (&self.screen.camera, self.screen.size());
                     Some((g.hit(camera, size, at[0], at[1])?, frame))
@@ -969,8 +1077,11 @@ impl Viewed for ModelView {
             from: at,
             last: at,
             moved: false,
+            by: IDENTITY,
+            dabbed: at,
         };
-        self.dab(at, &mut press, cx);
+        self.dab(at, &mut press);
+        self.show_stroke(&press);
         self.press = Some(press);
         self.redraw(cx);
     }
@@ -994,10 +1105,7 @@ impl Viewed for ModelView {
         };
         // Let go outside the window.
         if e.pressed_button.is_none() {
-            self.live = None;
-            self.painted = None;
-            self.touch();
-            return self.redraw(cx);
+            return self.leave(cx);
         }
         if !press.moved && (at[0] - press.from[0]).hypot(at[1] - press.from[1]) < CLICK {
             self.press = Some(press);
@@ -1012,11 +1120,12 @@ impl Viewed for ModelView {
                 if let Some(work) = &self.work {
                     let m = self.by(*handle, frame, press.from, at, e.modifiers.control);
                     self.live = Some(work.moved(follow, &m));
+                    press.by = m;
                     self.touch();
                 }
             }
             Drag::Box(_) => {}
-            Drag::Colors | Drag::Texture(_) | Drag::Weights => self.dab(at, &mut press, cx),
+            Drag::Colors | Drag::Texture(_) | Drag::Weights => self.brush_to(at, &mut press, cx),
         }
         self.press = Some(press);
         self.redraw(cx);
@@ -1039,6 +1148,13 @@ impl Viewed for ModelView {
             }
             Drag::Colors => {
                 if let Some(now) = self.live.clone() {
+                    let same = self
+                        .work
+                        .as_ref()
+                        .is_some_and(|w| w.difference(&now).is_none());
+                    if let Some(why) = self.unpainted(press.from).filter(|_| same) {
+                        notifications::info(cx, why);
+                    }
                     self.keep(&now, "Paint", cx);
                 }
             }
@@ -1046,6 +1162,8 @@ impl Viewed for ModelView {
                 let was = self.work.as_ref().zip(self.live.as_ref());
                 if let Some(op) = was.and_then(|(w, now)| weights::difference(&w.chunks, now)) {
                     self.edit(op, cx);
+                } else if let Some(why) = self.unpainted(press.from) {
+                    notifications::info(cx, why);
                 }
                 self.live = None;
                 self.touch();
@@ -1091,6 +1209,13 @@ impl Viewed for ModelView {
                     self.face_edit("duplicateFaces", None, cx);
                     Ok(String::new())
                 }
+                "a" => {
+                    if let Some(work) = &self.work {
+                        self.selected = work.all(self.level, &self.hidden);
+                    }
+                    self.redraw(cx);
+                    Ok(String::new())
+                }
                 "i" => {
                     if let Some(work) = &self.work {
                         self.selected = work.inverted(&self.selected, self.level, &self.hidden);
@@ -1124,6 +1249,11 @@ impl Viewed for ModelView {
                 if let Some(work) = &self.work {
                     self.selected = work.all(self.level, &self.hidden);
                 }
+                self.redraw(cx);
+            }
+            "[" | "]" if !matches!(self.does, Does::Change(_)) => {
+                let by = if key == "[" { 0.8 } else { 1.25 };
+                self.brush.radius = (self.brush.radius * by).clamp(0.01, 1000.);
                 self.redraw(cx);
             }
             "h" => self.hide_selected(m.shift, cx),
@@ -1176,6 +1306,7 @@ impl Render for ModelView {
                     from,
                     last,
                     moved: true,
+                    ..
                 }) => Some(screen::band(*from, *last)),
                 _ => None,
             })

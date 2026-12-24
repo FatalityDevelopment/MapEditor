@@ -801,9 +801,21 @@ mod tests {
             move |_, _| view.clone().into_any_element(),
         );
         cx.run_until_parked();
+        let (map, view) = cx.update(|_, cx| {
+            let view = page.read(cx).view().expect("the map is open");
+            // Off to where the other map has nothing to see.
+            view.update(cx, |v, _| v.screen.camera.eye = [1e6; 3]);
+            (maps::list(cx)[0].clone(), view)
+        });
+        let plan = |cx: &VisualTestContext| map.read_with(cx, |m, _| m.plan.clone());
+        let before = plan(cx).expect("drawn from above");
         let args = json!({ "map": "MP7DEM" });
         let now = json(call(cx, "assets_choose_map", args));
         assert_eq!(now["map"], "MP7DEM");
+        // The other map is looked at whole, and has its own picture from above.
+        assert!(view.read_with(cx, |v, _| v.screen.camera.eye[0] < 1e5));
+        let after = plan(cx).expect("drawn from above");
+        assert_ne!(after.stamp, before.stamp);
         let op = json!({ "op": "moveInstance", "placedIndex": 1, "position": [1, 2, 3] });
         call(cx, "assets_edit", json!({ "op": op })).unwrap();
         let scene = json(call(cx, "assets_map_scene", json!({})));
@@ -914,6 +926,285 @@ mod tests {
         cx.simulate_keystrokes("delete");
         rest(cx);
         assert_eq!(count(cx), more - 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_minimap_and_the_marks_go_to_what_they_show(cx: &mut TestAppContext) {
+        use map_editor::radar::Mark;
+        start(cx);
+        let folder = Folder::new("studio-minimap");
+        let path = folder.zdb();
+        let (page, cx) = cx.add_window_view(|window, cx| page::MapPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1300.), px(800.)));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(600));
+            cx.run_until_parked();
+        };
+        rest(cx);
+        rest(cx);
+        let map = cx.update(|_, cx| maps::list(cx)[0].clone());
+        let (view, minimap) = page.read_with(cx, |p, _| (p.view().unwrap(), p.minimap()));
+        if !minimap.read_with(cx, |m, _| m.on) {
+            minimap.update(cx, |m, cx| m.toggle(cx));
+        }
+        if minimap.read_with(cx, |m, _| m.north_up) {
+            minimap.update(cx, |m, cx| m.turn_north_up(cx));
+        }
+        rest(cx);
+        let dial = |cx: &mut VisualTestContext| minimap.read_with(cx, |m, cx| m.dial(cx).unwrap());
+        // The camera starts beside the map, which is all on it nevertheless.
+        let now = dial(cx);
+        for x in [-90., 90.] {
+            let [x, y] = now.at(x, 0., 100.);
+            assert!(x.hypot(y) < 100., "{now:?}");
+        }
+        let middle = cx
+            .debug_bounds("map-minimap")
+            .expect("it is drawn")
+            .center();
+        let on = |[x, y]: [f32; 2]| middle + point(px(x), px(y));
+
+        // A click on a start selects it, and has it in the middle of the view.
+        let blip = map.read_with(cx, |m, _| {
+            let all = &m.notes.as_ref().unwrap().blips;
+            let is = |m: Mark| !matches!(m, Mark::Objective | Mark::Action);
+            all.iter().find(|b| is(b.mark)).unwrap().clone()
+        });
+        cx.simulate_click(on(now.at(blip.x, blip.z, 100.)), Modifiers::default());
+        rest(cx);
+        view.read_with(cx, |v, cx| {
+            assert!(matches!(v.selected[..], [things::Pick::Point(_)]));
+            assert_eq!(v.selected_places(cx), [[blip.x, blip.z]]);
+            let [w, h] = v.screen.size().map(|s| s as f32 / 2.);
+            let scene = v.scene(cx).unwrap();
+            let at = position_of(&scene.items[v.selected[0].item(&scene).unwrap()].matrix);
+            let [x, y, _] = v.screen.camera.project(at, v.screen.size()).unwrap();
+            assert!((x - w).abs() < 2. && (y - h).abs() < 2., "{x} {y}");
+        });
+
+        // A drag takes the camera along, and the radar stays under the mouse until it is let go.
+        let eye = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.screen.camera.eye);
+        let far = |cx: &mut VisualTestContext| {
+            let (d, notes) = (dial(cx), map.read_with(cx, |m, _| m.notes.clone().unwrap()));
+            let free = |at: &[f32; 2]| d.near(&notes.blips, *at, 100., 8.).is_empty();
+            let mut all = (0..36).map(|i| (i as f32 * 0.175).sin_cos());
+            all.find_map(|(s, c)| Some([s * 60., c * 60.]).filter(free))
+                .expect("somewhere without a blip")
+        };
+        let from = far(cx);
+        let before = dial(cx);
+        cx.simulate_mouse_down(on(from), MouseButton::Left, Modifiers::default());
+        let first = eye(cx);
+        cx.simulate_mouse_move(on([0., 0.]), Some(MouseButton::Left), Modifiers::default());
+        assert_ne!(eye(cx), first);
+        assert_eq!(dial(cx), before);
+        cx.simulate_mouse_up(on([0., 0.]), MouseButton::Left, Modifiers::default());
+        rest(cx);
+        assert!(!view.read_with(cx, |v, _| v.is_pressed()));
+        // The corners beside the round go nowhere.
+        let still = eye(cx);
+        cx.simulate_click(on([-92., -92.]), Modifiers::default());
+        assert_eq!(eye(cx), still);
+        // Nearer, but not without end.
+        let wide = dial(cx).range;
+        minimap.update(cx, |m, cx| m.zoom(0.7, cx));
+        assert!(dial(cx).range < wide);
+        minimap.update(cx, |m, cx| {
+            m.zoom(1e-9, cx);
+            m.turn_north_up(cx)
+        });
+        assert!(dial(cx).range > 10. && dial(cx).yaw == 0.);
+        minimap.update(cx, |m, cx| m.turn_north_up(cx));
+
+        // A click on a mark opens what it is of, and leaves the selection as it is.
+        view.update(cx, |v, cx| v.frame_all(cx));
+        rest(cx);
+        let mark = view.read_with(cx, |v, cx| {
+            let marks = v.marks_in_sight(cx);
+            let [x, y] = marks.first().expect("a mark").at;
+            v.screen.bounds.get().unwrap().origin + point(px(x), px(y - 6.))
+        });
+        let selected = view.read_with(cx, |v, _| v.selected.clone());
+        assert!(!selected.is_empty());
+        cx.simulate_click(mark, Modifiers::default());
+        rest(cx);
+        page.read_with(cx, |p, _| {
+            assert!(matches!(
+                p.beside,
+                page::Beside::Mission | page::Beside::Actions
+            ))
+        });
+        assert_eq!(view.read_with(cx, |v, _| v.selected.clone()), selected);
+        // That of an action is open even though something else is selected.
+        view.update(cx, |_, cx| cx.emit(viewport::Go::Action(0)));
+        rest(cx);
+        page.read_with(cx, |p, _| {
+            assert!(p.beside == page::Beside::Actions && p.action == Some(0))
+        });
+
+        // The picture of the map follows an edit of what stands on it.
+        let plan = map.read_with(cx, |m, _| m.plan.as_ref().unwrap().stamp);
+        view.update(cx, |v, cx| {
+            let scene = v.scene(cx).unwrap();
+            let crate_ = things::Pick::of(&scene, map_editor::scene::Target::Instance(1));
+            v.select(crate_.into_iter().collect(), cx);
+            v.move_by([20., 0., 0.], cx);
+        });
+        rest(cx);
+        rest(cx);
+        assert_ne!(
+            map.read_with(cx, |m, _| m.plan.as_ref().unwrap().stamp),
+            plan
+        );
+    }
+
+    #[gpui_kit::test]
+    fn what_is_typed_is_done_to_what_it_was_typed_for(cx: &mut TestAppContext) {
+        start(cx);
+        let folder = Folder::new("studio-typed");
+        let path = folder.zdb();
+        let (page, cx) = cx.add_window_view(|window, cx| page::MapPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1300.), px(800.)));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        // Only the active window tells an input that it was left.
+        cx.update(|window, _| window.activate_window());
+        rest(cx);
+        let map = cx.update(|_, cx| maps::list(cx)[0].clone());
+        let view = page.read_with(cx, |p, _| p.view().unwrap());
+        let places = |cx: &mut VisualTestContext| {
+            map.read_with(cx, |m, _| -> Vec<[f32; 3]> {
+                let all = m.session.package.instances().unwrap();
+                all[1..].iter().map(|i| position_of(&i.matrix)).collect()
+            })
+        };
+        let row = |cx: &mut VisualTestContext, i: usize, with: Modifiers| {
+            let names = ["map-row-0", "map-row-1", "map-row-2", "map-row-3"];
+            let at = cx.debug_bounds(names[i]).expect("a row").center();
+            cx.simulate_click(at, with);
+            rest(cx);
+        };
+        let before = places(cx);
+        row(cx, 0, Modifiers::default());
+        // Its X, and then the other crate is clicked without Enter.
+        let field = cx.debug_bounds("field-X, Y, Z").expect("its place");
+        let at = field.origin + point(px(100.), field.size.height / 2.);
+        cx.simulate_click(at, Modifiers::default());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("50");
+        row(cx, 1, Modifiers::default());
+        let after = places(cx);
+        assert_eq!(after[0], [50., before[0][1], before[0][2]]);
+        assert_eq!(after[1..], before[1..]);
+
+        // The same when a start is clicked on the minimap, which selects it at once.
+        row(cx, 1, Modifiers::default());
+        let field = cx.debug_bounds("field-X, Y, Z").expect("its place");
+        let at = field.origin + point(px(100.), field.size.height / 2.);
+        cx.simulate_click(at, Modifiers::default());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("70");
+        let points = |cx: &mut VisualTestContext| {
+            map.read_with(cx, |m, _| -> Vec<[f32; 2]> {
+                let all = m.session.package.points();
+                all.iter().map(|p| [p.x, p.z]).collect()
+            })
+        };
+        let (props, starts) = (places(cx), points(cx));
+        let minimap = page.read_with(cx, |p, _| p.minimap());
+        let [x, y] = minimap.read_with(cx, |m, cx| {
+            m.dial(cx).unwrap().at(starts[0][0], starts[0][1], 100.)
+        });
+        let middle = cx.debug_bounds("map-minimap").unwrap().center();
+        cx.simulate_click(middle + point(px(x), px(y)), Modifiers::default());
+        rest(cx);
+        assert!(view.read_with(cx, |v, _| matches!(
+            v.selected[..],
+            [things::Pick::Point(_)]
+        )));
+        assert_eq!(points(cx), starts);
+        assert_eq!(places(cx)[1], [70., props[1][1], props[1][2]]);
+
+        // Shift takes the rows between, Ctrl one more or less.
+        let count = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.selected.len());
+        row(cx, 0, Modifiers::default());
+        row(cx, 2, Modifiers::shift());
+        assert_eq!(count(cx), 3);
+        row(cx, 1, Modifiers::control());
+        assert_eq!(count(cx), 2);
+
+        // A step of the grid there and back, before the scene knows of the first.
+        let before = places(cx);
+        row(cx, 0, Modifiers::default());
+        view.update(cx, |v, cx| {
+            v.screen.camera.yaw = 80.;
+            v.nudge(0., 1., 0., cx);
+        });
+        assert_eq!(places(cx)[0][0], before[0][0] - 4.);
+        view.update(cx, |v, cx| v.nudge(0., -1., 0., cx));
+        rest(cx);
+        assert_eq!(places(cx), before);
+
+        // Everything is selected, copied with its points, and pasted where the camera looks.
+        let all = |cx: &mut VisualTestContext| {
+            let points = map.read_with(cx, |m, _| m.session.package.points().len());
+            (places(cx).len(), points)
+        };
+        let had = all(cx);
+        view.update_in(cx, |v, window, cx| v.screen.focus.clone().focus(window, cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        assert_eq!(count(cx), had.0 + had.1);
+        view.update(cx, |v, cx| {
+            v.screen.camera = map_editor::render::Camera {
+                eye: [60., 40., 90.],
+                pitch: -80.,
+                yaw: 0.,
+                fov: 20.,
+            };
+            screen::Viewed::redraw(v, cx);
+        });
+        rest(cx);
+        cx.simulate_keystrokes("ctrl-v");
+        rest(cx);
+        assert_eq!(all(cx), (had.0 * 2, had.1 * 2));
+        assert_eq!(count(cx), had.0 + had.1);
+        view.read_with(cx, |v, cx| {
+            let at = v.selected_places(cx);
+            let mean = |k: usize| at.iter().map(|p| p[k]).sum::<f32>() / at.len() as f32;
+            let to = [mean(0) - 60., mean(1) - 83.];
+            assert!(to.iter().all(|d| d.abs() < 40.), "{to:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_map_is_shown_as_it_was_last(cx: &mut TestAppContext) {
+        use map_editor::{render::Shading, scene::Layer};
+        start(cx);
+        let folder = Folder::new("studio-kept");
+        let path = folder.zdb();
+        cx.update(|cx| maps::open(path, cx, |m, _| assert!(m.is_ok())));
+        cx.run_until_parked();
+        let map = cx.update(|cx| maps::list(cx)[0].clone());
+        let new = |cx: &mut TestAppContext| cx.new(|cx| viewport::Viewport::new(map.clone(), cx));
+        new(cx).update(cx, |v, _| {
+            assert_eq!(v.hidden, [Layer::Sky, Layer::Collision]);
+            (v.hidden, v.shading) = (vec![Layer::Clutter], Shading::Wire);
+            (v.snap, v.grid, v.people) = (things::Snap::Corner, 16., false);
+            v.remember();
+        });
+        new(cx).update(cx, |v, _| {
+            assert_eq!(v.hidden, [Layer::Clutter]);
+            assert_eq!(v.shading, Shading::Wire);
+            assert_eq!(
+                (v.snap, v.grid, v.people),
+                (things::Snap::Corner, 16., false)
+            );
+        });
+        crate::base::storage::set("mapEditor.view", Value::Null);
     }
 
     #[gpui_kit::test]
@@ -1127,6 +1418,41 @@ mod tests {
         cx.simulate_keystrokes("ctrl-z q");
         rest(cx);
         assert_eq!(texture(cx), plain);
+        // A stroke is the same however fast the mouse goes, and has no gaps.
+        let far = 48;
+        let mut strokes = Vec::new();
+        for by in [far, 1] {
+            view.update(cx, |v, cx| {
+                v.brush.radius = 0.1;
+                v.set_does(Does::Texture, cx);
+            });
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            let mut to = at;
+            for x in (by..=far).step_by(by as usize) {
+                to = at + point(px(x as f32), px(0.));
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+            }
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            rest(cx);
+            let now = texture(cx);
+            strokes.push(now.iter().zip(&plain).filter(|(a, b)| a != b).count());
+            cx.simulate_keystrokes("ctrl-z q");
+            rest(cx);
+        }
+        let [fast, slow] = strokes[..] else { panic!() };
+        assert!(slow > 0 && fast * 10 > slow * 9, "{strokes:?}");
+        // Ctrl+click takes the texture's colour, and paints nothing; the brackets size the brush.
+        view.update(cx, |v, cx| {
+            v.brush.color = [1, 2, 3];
+            v.set_does(Does::Texture, cx);
+        });
+        cx.simulate_click(at, Modifiers::control());
+        rest(cx);
+        let taken = view.read_with(cx, |v, _| v.brush.color);
+        assert!(plain.as_chunks::<4>().0.iter().any(|c| c[..3] == taken));
+        assert_eq!(texture(cx), plain);
+        cx.simulate_keystrokes("] ] [ q");
+        assert!(view.read_with(cx, |v, _| (v.brush.radius - 0.125).abs() < 1e-4));
         // The UV editor's own buttons work on all that is shown.
         uv.update(cx, |u, cx| {
             u.turn(|m, _| map_editor::uvs::Turn::Scale([-1., 1.], m), cx)
@@ -1268,6 +1594,144 @@ mod tests {
             rest(cx);
         }
         assert!(page.read_with(cx, |p, cx| p.is_dirty(cx)));
+    }
+
+    #[gpui_kit::test]
+    fn a_pose_is_kept_at_the_frame_it_was_typed_at(cx: &mut TestAppContext) {
+        start(cx);
+        let folder = Folder::new("studio-typed-pose");
+        let path = folder.people();
+        folder.tables();
+        let (page, cx) =
+            cx.add_window_view(|window, cx| anim_page::AnimPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1300.), px(800.)));
+        cx.run_until_parked();
+        let (map, view) = page.read_with(cx, |p, _| p.open.clone().expect("the package is open"));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        rest(cx);
+        // Only the active window tells an input that it was left.
+        cx.update(|window, _| window.activate_window());
+        page.update(cx, |p, cx| {
+            p.beside = anim_page::Beside::Bones;
+            cx.notify();
+        });
+        view.update(cx, |v, cx| {
+            v.set_frame(1, cx);
+            v.pick(Some("hips".into()), cx);
+        });
+        rest(cx);
+        let place = |cx: &mut VisualTestContext, frame: i64| {
+            view.update(cx, |v, cx| {
+                v.set_frame(frame, cx);
+                position_of(&v.bones()[v.picked().unwrap()].local)
+            })
+        };
+        let before = [1, 4].map(|f| place(cx, f));
+        place(cx, 1);
+        rest(cx);
+        // A place at frame 1, and then the end of the time line is clicked without Enter.
+        let field = cx.debug_bounds("field-Position").expect("its place");
+        let at = field.origin + point(px(100.), field.size.height / 2.);
+        cx.simulate_click(at, Modifiers::default());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("9");
+        let line = cx.debug_bounds("anim-time").expect("the time line");
+        let end = point(line.right() - px(1.), line.center().y);
+        cx.simulate_click(end, Modifiers::default());
+        rest(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.frame()), 4);
+        let after = [1, 4].map(|f| place(cx, f));
+        assert_eq!(after[1], before[1]);
+        assert!((after[0][0] - 9.).abs() < 0.01, "{after:?}");
+        map.update(cx, |m, cx| m.undo(cx).unwrap());
+
+        // Going round the character does not move the time, also over the line; a drag that began on the line does.
+        place(cx, 2);
+        rest(cx);
+        let left = Some(MouseButton::Left);
+        let from = view.read_with(cx, |v, _| v.screen.bounds.get().unwrap().origin)
+            + point(px(20.), px(20.));
+        let none = Modifiers::default();
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(from + point(px(30.), px(30.)), left, none);
+        cx.simulate_mouse_move(end, left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+        assert_eq!(view.read_with(cx, |v, _| v.frame()), 2);
+        cx.simulate_mouse_down(line.center(), MouseButton::Left, none);
+        cx.simulate_mouse_move(end - point(px(0.), px(200.)), left, none);
+        cx.simulate_mouse_up(end - point(px(0.), px(200.)), MouseButton::Left, none);
+        assert_eq!(view.read_with(cx, |v, _| v.frame()), 4);
+    }
+
+    #[gpui_kit::test]
+    fn another_model_starts_afresh(cx: &mut TestAppContext) {
+        use model_view::Does;
+        start(cx);
+        let folder = Folder::new("studio-afresh");
+        let path = folder.people();
+        folder.tables();
+        let (page, cx) =
+            cx.add_window_view(|window, cx| model_page::ModelPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1300.), px(800.)));
+        cx.run_until_parked();
+        let (map, view, uv) =
+            page.read_with(cx, |p, _| p.open.clone().expect("the package is open"));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        let named = |cx: &mut VisualTestContext, name: &str| {
+            map.read_with(cx, |m, _| {
+                Named::of(m.session.package.resolve(name).unwrap())
+            })
+        };
+        let (man, other) = (named(cx, "MESH_man"), named(cx, "crate"));
+        view.update(cx, |v, cx| v.show(other.clone(), cx));
+        rest(cx);
+
+        // A drag in the UV editor whose end was not seen leaves the model as it was.
+        let plain = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| {
+                let was = &v.work.as_ref().unwrap().chunks;
+                was.iter().zip(v.now()).all(|(a, b)| a.uvs == b.uvs)
+            })
+        };
+        uv.update(cx, |u, cx| {
+            u.selected = (0..3).map(|v| (0, v)).collect();
+            u.set_turning(cx);
+        });
+        let sheet = cx.debug_bounds("uv-sheet").expect("the UV editor");
+        let (from, none) = (sheet.origin + point(px(12.), px(12.)), Modifiers::default());
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        let to = from + point(px(90.), px(60.));
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
+        assert!(!plain(cx));
+        cx.simulate_mouse_move(to, None, none);
+        rest(cx);
+        assert!(plain(cx));
+
+        // The keys go to the model after that, so Ctrl+Z works.
+        let focus = view.read_with(cx, |v, _| v.screen.focus.clone());
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+
+        // Its corners are not those of the next model, and that has no weights to paint.
+        assert_eq!(uv.read_with(cx, |u, _| u.selected.len()), 3);
+        view.update(cx, |v, cx| {
+            v.show(man, cx);
+            v.set_does(Does::Weights, cx);
+            assert!(v.does == Does::Weights);
+        });
+        rest(cx);
+        assert_eq!(uv.read_with(cx, |u, _| u.selected.len()), 0);
+        view.update(cx, |v, cx| {
+            v.show(other, cx);
+            assert!(v.does != Does::Weights);
+        });
     }
 
     #[gpui_kit::test]

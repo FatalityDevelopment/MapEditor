@@ -1,7 +1,7 @@
 //! The Map Editor's page: the tools across the top, what the map places, its models and its problems on the left, the
 //! map in 3D, and what is selected on the right.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -91,7 +91,11 @@ pub struct MapPage {
     problem: Option<String>,
     tab: Tab,
     query: Entity<InputState>,
-    rows: Vec<Row>,
+    rows: Rc<Vec<Row>>,
+    /// The row that was clicked last, which a Shift+click goes on from.
+    from: Option<usize>,
+    /// What the list was last scrolled to, or had no row for.
+    revealed: Option<Pick>,
     /// What the rows were made of.
     rows_of: Option<(u64, Tab, String)>,
     list: UniformListScrollHandle,
@@ -143,7 +147,9 @@ impl MapPage {
             problem: None,
             tab: Tab::Placed,
             query,
-            rows: Vec::new(),
+            rows: Rc::default(),
+            from: None,
+            revealed: None,
             rows_of: None,
             list: UniformListScrollHandle::new(),
             fields: Fields::default(),
@@ -152,7 +158,7 @@ impl MapPage {
             action: None,
             acted: None,
             unfolded: None,
-            minimap: cx.new(|_| Minimap::default()),
+            minimap: cx.new(Minimap::new),
             mode: Mode::Select,
             list_width: storage::get_f32(LIST_KEY, LIST_WIDTH),
             sizing: None,
@@ -179,22 +185,33 @@ impl MapPage {
                     }
                     cx.notify();
                 }));
-                self.watching.push(cx.subscribe(&view, |this, _, go, cx| {
-                    match go {
-                        Go::Action(row) => {
-                            this.action = Some(*row);
-                            this.beside = Beside::Actions;
+                self.watching
+                    .push(cx.subscribe(&view, |this, view, go, cx| {
+                        match go {
+                            Go::Action(row) => {
+                                this.action = Some(*row);
+                                // It is this one that is open, not that of what is selected.
+                                this.acted = view.read(cx).selected.last().cloned();
+                                this.beside = Beside::Actions;
+                            }
+                            Go::Mission(name) => {
+                                this.unfolded = Some(name.clone());
+                                this.beside = Beside::Mission;
+                            }
                         }
-                        Go::Mission => this.beside = Beside::Mission,
-                    }
-                    cx.notify();
-                }));
+                        cx.notify();
+                    }));
                 self.minimap.update(cx, |m, cx| m.watch(&map, &view, cx));
                 self.open = Some((map, view));
             }
             Err(e) => self.problem = Some(e),
         }
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn minimap(&self) -> Entity<Minimap> {
+        self.minimap.clone()
     }
 
     #[cfg(test)]
@@ -396,8 +413,20 @@ impl MapPage {
         if m.is_current() {
             let of = (m.session.revision, self.tab, words);
             if self.rows_of.as_ref() != Some(&of) {
-                self.rows = self.make_rows(m, &of.2);
+                self.rows = Rc::new(self.make_rows(m, &of.2));
                 self.rows_of = Some(of);
+                self.from = None;
+            }
+            // What is selected on the map is found in the list.
+            let last = view.read(cx).selected.last();
+            if self.revealed.as_ref() != last {
+                self.revealed = last.cloned();
+                let is = |r: &Row| matches!(&r.goes, Goes::To(p) if Some(p) == last);
+                if self.tab == Tab::Placed
+                    && let Some(i) = self.rows.iter().position(is)
+                {
+                    self.list.scroll_to_item(i, ScrollStrategy::Center);
+                }
             }
         }
         let on: Vec<Goes> = {
@@ -455,6 +484,7 @@ impl MapPage {
                     let whole = row.text.clone();
                     div()
                         .id(("map-row", i))
+                        .debug_selector(|| format!("map-row-{i}"))
                         .h(px(22.))
                         .w_full()
                         .flex()
@@ -474,9 +504,15 @@ impl MapPage {
                         .on_click(move |e, window, cx| {
                             let twice = e.click_count() == 2;
                             let m = e.modifiers();
-                            let more = m.shift || m.control;
+                            let (range, more) = (m.shift, m.control);
                             let _ = weak.update(cx, |this, cx| {
-                                this.go(goes.clone(), twice, more, cx);
+                                match this.from.filter(|_| range) {
+                                    Some(from) => this.go_through(from, i, more, cx),
+                                    None => {
+                                        this.from = Some(i);
+                                        this.go(goes.clone(), twice, more || range, cx);
+                                    }
+                                }
                                 // The keys work on what was picked.
                                 this.focus_handle(cx).focus(window, cx);
                             });
@@ -504,6 +540,24 @@ impl MapPage {
                 .child(list)
                 .into_any_element(),
         )
+    }
+
+    /// Selects the things of the rows from one to another, beside what is selected when `more`.
+    fn go_through(&mut self, from: usize, to: usize, more: bool, cx: &mut Context<Self>) {
+        let rows = self.rows.clone();
+        let rows = rows.get(from.min(to)..=from.max(to)).unwrap_or_default();
+        self.with_view(cx, |v, cx| {
+            let mut picks = if more { v.selected.clone() } else { Vec::new() };
+            for r in rows {
+                if let Goes::To(p) = &r.goes
+                    && (!more || !picks.contains(p))
+                {
+                    picks.push(p.clone());
+                }
+            }
+            v.set_mode(Mode::Select, cx);
+            v.select(picks, cx);
+        });
     }
 
     /// A row was clicked: selects its thing (twice: goes to it), or picks its model up.
@@ -727,6 +781,7 @@ impl MapPage {
                     .on_click(move |_, _, cx| {
                         view.update(cx, |v, cx| {
                             f(v);
+                            v.remember();
                             v.redraw(cx);
                         })
                     })
@@ -787,6 +842,7 @@ impl MapPage {
                     .on_click(move |_, _, cx| {
                         view.update(cx, |v, cx| {
                             f(v, cx);
+                            v.remember();
                             v.redraw(cx);
                         })
                     })
@@ -832,6 +888,14 @@ impl MapPage {
                     .checked(minimap.read(cx).on)
                     .on_click(move |_, _, cx| {
                         round.update(cx, |m, cx| m.toggle(cx));
+                    }),
+            );
+            let round = minimap.clone();
+            menu = menu.item(
+                PopupMenuItem::new("Minimap with North Up")
+                    .checked(minimap.read(cx).north_up)
+                    .on_click(move |_, _, cx| {
+                        round.update(cx, |m, cx| m.turn_north_up(cx));
                     }),
             );
             let (shading, light, locked, walking) =

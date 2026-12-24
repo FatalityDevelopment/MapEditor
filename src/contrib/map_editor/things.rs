@@ -7,6 +7,7 @@ use map_editor::{
     arrange::{self, Align, Brush, Chance},
     gizmo::Kind,
     matrix::{Matrix, Vec3, about, compose, multiply, position_of, scale_of, turn, yaw_of},
+    prefabs,
     scene::{Layer, Scene, Target},
     zipper::geo::At,
 };
@@ -41,9 +42,8 @@ impl Pick {
     pub fn target(&self, scene: &Scene) -> Option<Target> {
         match self {
             Self::Placed { at, model } => scene
-                .instances
-                .iter()
-                .position(|i| i.at == *at && i.model == *model)
+                .instance(*at)
+                .filter(|i| scene.instances[*i].model == *model)
                 .map(Target::Instance),
             Self::Point(name) => scene
                 .points
@@ -83,6 +83,20 @@ pub fn move_op(pick: &Pick, m: &Matrix) -> Value {
             json!({ "op": op, key: index, "matrix": m })
         }
     }
+}
+
+/// The model and the place of an edit that places something.
+pub fn part_of(op: &Value) -> Option<(String, Matrix)> {
+    let m = serde_json::from_value(op["matrix"].clone()).ok()?;
+    Some((op["model"].as_str()?.to_owned(), m))
+}
+
+/// A name like this one that no point has.
+fn free_name(name: &str, names: &[String]) -> String {
+    let taken = |n: &str| names.iter().any(|p| p.eq_ignore_ascii_case(n));
+    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let mut all = (1..10_000).map(|n| format!("{stem}{n}"));
+    all.find(|n| !taken(n)).unwrap_or_default()
 }
 
 /// What to call several edits at once.
@@ -182,6 +196,19 @@ impl Viewport {
         self.redraw(cx);
     }
 
+    /// Does something to these things instead of what is selected: a panel's field is left, and what was typed in it
+    /// taken, only after something else was selected.
+    pub fn with_picks(
+        &mut self,
+        picks: &[Pick],
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let selected = std::mem::replace(&mut self.selected, picks.to_vec());
+        f(self, cx);
+        self.selected = selected;
+    }
+
     /// The selected things of the scene: their items with where they stand.
     pub fn chosen(&self, scene: &Scene) -> Vec<(Pick, usize, Matrix)> {
         self.selected
@@ -212,14 +239,29 @@ impl Viewport {
         self.select(all, cx);
     }
 
+    /// Everything placed that the mouse can take.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(scene) = self.scene(cx) else { return };
+        let unseen = self.unseen_items(&scene);
+        let is_fixed = |t: Target| matches!(t, Target::Instance(i) if scene.instances[i].fixed);
+        let all = scene.items.iter().enumerate();
+        let all = all
+            .filter(|(n, i)| self.can_pick(i.layer) && !unseen.contains(n) && !is_fixed(i.target))
+            .filter_map(|(_, i)| Pick::of(&scene, i.target))
+            .collect();
+        self.select(all, cx);
+    }
+
     /// Adds what stands inside a rectangle of the view.
     pub fn select_in(&mut self, a: [f32; 2], b: [f32; 2], cx: &mut Context<Self>) {
         let Some(scene) = self.scene(cx) else { return };
         let size = self.screen.size();
         let inside = |k: usize, v: f32| (a[k].min(b[k])..=a[k].max(b[k])).contains(&v);
         let mut picks = self.selected.clone();
+        let had: HashSet<usize> = picks.iter().filter_map(|p| p.item(&scene)).collect();
+        let unseen = self.unseen_items(&scene);
         for (n, item) in scene.items.iter().enumerate() {
-            if !self.can_pick(item.layer) || self.unseen_items(&scene).contains(&n) {
+            if !self.can_pick(item.layer) || unseen.contains(&n) || had.contains(&n) {
                 continue;
             }
             let [low, high] = arrange::bounds(&scene, n);
@@ -229,11 +271,7 @@ impl Viewport {
                 .camera
                 .project(middle, size)
                 .is_some_and(|[x, y, _]| inside(0, x) && inside(1, y));
-            if let Some(pick) = on.then(|| Pick::of(&scene, item.target)).flatten()
-                && !picks.contains(&pick)
-            {
-                picks.push(pick);
-            }
+            picks.extend(on.then(|| Pick::of(&scene, item.target)).flatten());
         }
         self.select(picks, cx);
     }
@@ -321,7 +359,8 @@ impl Viewport {
         let Some(scene) = self.scene(cx) else { return };
         let moved: Vec<_> = things
             .into_iter()
-            .filter(|(_, i, m)| scene.items[*i].matrix != *m)
+            // From where they are now, which the scene may not know yet.
+            .filter(|(_, i, m)| self.settling.get(i).unwrap_or(&scene.items[*i].matrix) != m)
             .collect();
         let ops: Vec<_> = moved.iter().map(|(p, _, m)| move_op(p, m)).collect();
         self.settling.extend(moved.iter().map(|(_, i, m)| (*i, *m)));
@@ -392,6 +431,24 @@ impl Viewport {
 
     pub fn move_by(&mut self, by: Vec3, cx: &mut Context<Self>) {
         self.each("Move", |_, m| multiply(&compose(by, 0., 1.), m), cx);
+    }
+
+    /// Moves what is selected a step of the grid: to the right, away from the camera, or up.
+    pub fn nudge(&mut self, right: f32, ahead: f32, up: f32, cx: &mut Context<Self>) {
+        let is_flat = self.selected.iter().any(|p| p.kind() == Kind::Flat);
+        if self.selected.is_empty() || (up != 0. && is_flat) {
+            return;
+        }
+        // Along the axis of the world that is nearest to where the camera looks.
+        let yaw = ((self.screen.camera.yaw / 90.).round() * 90.).to_radians();
+        let (s, c) = (yaw.sin().round(), yaw.cos().round());
+        let g = self.grid;
+        let by = [
+            (right * c - ahead * s) * g,
+            up * g,
+            (-right * s - ahead * c) * g,
+        ];
+        self.move_by(by, cx);
     }
 
     pub fn turn_by(&mut self, degrees: f32, cx: &mut Context<Self>) {
@@ -530,12 +587,7 @@ impl Viewport {
                     let Some(p) = scene.points.iter().find(|p| p.name == *name) else {
                         continue;
                     };
-                    let taken = |n: &str| names.iter().any(|p| p.eq_ignore_ascii_case(n));
-                    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-                    let new = (1..10_000)
-                        .map(|n| format!("{stem}{n}"))
-                        .find(|n| !taken(n))
-                        .unwrap_or_default();
+                    let new = free_name(name, &names);
                     ops.push(
                         json!({ "op": "addPoint", "name": new, "kind": p.kind.name(),
                         "team": p.team, "position": position_of(&to) }),
@@ -584,7 +636,13 @@ impl Viewport {
                     "op": if matches!(at, At::Clutter(_)) { "addClutter" } else { "placeInstance" },
                     "model": model, "matrix": m,
                 })),
-                Pick::Point(_) => None,
+                Pick::Point(name) => {
+                    let p = scene.points.iter().find(|p| p.name == *name)?;
+                    Some(json!({
+                        "op": "addPoint", "name": name, "kind": p.kind.name(), "team": p.team,
+                        "position": position_of(m),
+                    }))
+                }
             })
             .collect();
         if !things.is_empty() {
@@ -601,17 +659,51 @@ impl Viewport {
         let Some(mut ops) = v["mapEditor"].as_array().cloned() else {
             return notifications::info(cx, "Copy something of a map first.");
         };
-        let known = ["placeInstance", "addClutter"];
-        ops.retain(|o| o["op"].as_str().is_some_and(|o| known.contains(&o)));
-        let wanted: Vec<_> = ops
-            .iter_mut()
-            .filter_map(|o| {
-                let x = o["matrix"][12].as_f64()?;
-                o["matrix"][12] = json!(x + 2.);
-                let at = |k: usize| o["matrix"][12 + k].as_f64().unwrap_or(0.) as f32;
-                Some((o["model"].as_str()?.to_owned(), std::array::from_fn(at)))
-            })
-            .collect();
+        let place = |o: &Value| -> Option<Vec3> {
+            let (of, from) = match o["op"].as_str()? {
+                "placeInstance" | "addClutter" => (&o["matrix"], 12),
+                "addPoint" => (&o["position"], 0),
+                _ => return None,
+            };
+            let [x, y, z] = [0, 1, 2].map(|k| of[from + k].as_f64().map(|v| v as f32));
+            Some([x?, y?, z?])
+        };
+        ops.retain(|o| place(o).is_some());
+        let Some(scene) = self.scene(cx).filter(|_| !ops.is_empty()) else {
+            return;
+        };
+        // Beside where they were when that is seen, else in the middle of the view: another map may have nothing there.
+        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in ops.iter().filter_map(place) {
+            for k in 0..3 {
+                (low[k], high[k]) = (low[k].min(p[k]), high[k].max(p[k]));
+            }
+        }
+        let from = [(low[0] + high[0]) / 2., low[1], (low[2] + high[2]) / 2.];
+        let by = match self.is_seen(from) {
+            true => [2., 0., 0.],
+            false => {
+                let to = self.middle();
+                std::array::from_fn(|k| to[k] - from[k])
+            }
+        };
+        let mut names: Vec<String> = scene.points.iter().map(|p| p.name.clone()).collect();
+        let mut wanted = Vec::new();
+        for o in &mut ops {
+            let Some(at) = place(o) else { continue };
+            let to: Vec3 = std::array::from_fn(|k| at[k] + by[k]);
+            if o["op"] == "addPoint" {
+                let name = free_name(o["name"].as_str().unwrap_or("Point"), &names);
+                (o["name"], o["position"]) = (json!(name), json!(to));
+                names.push(name.clone());
+                wanted.push((name, to));
+            } else {
+                for (k, v) in to.iter().enumerate() {
+                    o["matrix"][12 + k] = json!(v);
+                }
+                wanted.push((o["model"].as_str().unwrap_or_default().to_owned(), to));
+            }
+        }
         let label = of_many("Paste", ops.len());
         if self.edit_all(label, ops, cx) {
             self.wanted = wanted;
@@ -661,9 +753,17 @@ impl Viewport {
                 }
             }
             Placing::Prefab(name) => {
-                let yaw = self.options.yaw;
+                let yaw = match self.options.random_yaw {
+                    true => self.chance.between(0., 360.),
+                    false => self.options.yaw,
+                };
                 let op = json!({ "op": "placePrefab", "prefab": name, "position": at, "yaw": yaw });
-                self.edit(&op, cx);
+                let parts = self.map.read(cx).session.prefabs.clone();
+                let parts = parts.and_then(|d| prefabs::edits(&d, &name, at, yaw).ok());
+                if self.edit(&op, cx).is_some() {
+                    let parts = parts.iter().flatten().filter_map(part_of);
+                    self.wanted = parts.map(|(model, m)| (model, position_of(&m))).collect();
+                }
             }
         }
     }

@@ -17,7 +17,7 @@ use map_editor::{
 
 use super::{
     fields::tip,
-    model_view::ModelView,
+    model_view::{ModelView, Named},
     screen::{self, CLICK},
 };
 use crate::{
@@ -42,7 +42,7 @@ enum Drag {
 pub struct UvView {
     model: Entity<ModelView>,
     sheet: Sheet,
-    selected: BTreeSet<Of>,
+    pub selected: BTreeSet<Of>,
     way: Way,
     /// The texture that is shown, and which it is.
     picture: Option<(String, Arc<Picture>)>,
@@ -51,6 +51,8 @@ pub struct UvView {
     drag: Option<(Drag, [f32; 2], [f32; 2])>,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     image: Option<Arc<RenderImage>>,
+    /// The model that the selection is of, with the sizes of its batches.
+    of: Option<(Named, Vec<usize>)>,
     /// What the picture is of.
     drawn: Option<Drawn>,
 }
@@ -76,6 +78,7 @@ impl UvView {
             drag: None,
             bounds: Rc::default(),
             image: None,
+            of: None,
             drawn: None,
         }
     }
@@ -97,6 +100,13 @@ impl UvView {
             .filter(|c| work.chunks[*c].texture.as_ref() == Some(&texture))
             .collect();
         Some((texture, of))
+    }
+
+    /// Drags turn what is selected from now on.
+    #[cfg(test)]
+    pub fn set_turning(&mut self, cx: &mut Context<Self>) {
+        self.way = Way::Turn;
+        cx.notify();
     }
 
     fn read_picture(&mut self, texture: &str, cx: &App) {
@@ -132,7 +142,12 @@ impl UvView {
         Some([0, 1].map(|k| (low[k] + high[k]) / 2.))
     }
 
-    fn down(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The keys go to the model, as undo does.
+        let focus = self.model.read(cx).screen.focus.clone();
+        focus.focus(window, cx);
+        // Or the page would take them.
+        window.prevent_default();
         let at = self.at(e.position);
         let Some((_, of)) = self.shown(cx) else {
             return;
@@ -185,7 +200,10 @@ impl UvView {
             return;
         };
         if e.pressed_button.is_none() {
-            self.drag = None;
+            // Let go outside the window.
+            if let Some((Drag::Change(_), ..)) = self.drag.take() {
+                self.model.update(cx, |m, cx| m.leave(cx));
+            }
             return cx.notify();
         }
         let before = std::mem::replace(last, at);
@@ -297,6 +315,16 @@ impl UvView {
             self.sheet.frame([0.; 2], [1.; 2]);
         }
         self.sheet.size = size;
+        let m = self.model.read(cx);
+        let sizes = m.work.iter().flat_map(|w| &w.chunks);
+        let sizes = sizes.map(|c| c.uvs.len()).collect();
+        let of = m.model.clone().map(|m| (m, sizes));
+        if self.of != of {
+            // The numbers mean other corners now.
+            self.of = of;
+            self.selected.clear();
+            self.drag = None;
+        }
         let shown = self.shown(cx);
         if let Some((texture, _)) = &shown {
             self.read_picture(texture, cx);
@@ -383,11 +411,12 @@ impl Render for UvView {
         let (bounds, weak) = (self.bounds.clone(), cx.entity().downgrade());
         let mut sheet = div()
             .id("uv-sheet")
+            .debug_selector(|| "uv-sheet".into())
             .flex_1()
             .min_h_0()
             .relative()
             .overflow_hidden()
-            .on_any_mouse_down(cx.listener(|this, e, _, cx| this.down(e, cx)))
+            .on_any_mouse_down(cx.listener(|this, e, window, cx| this.down(e, window, cx)))
             .on_mouse_move(cx.listener(|this, e, _, cx| this.moved(e, cx)))
             .on_scroll(cx.listener(|this, e, _, cx| this.wheel(e, cx)));
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {

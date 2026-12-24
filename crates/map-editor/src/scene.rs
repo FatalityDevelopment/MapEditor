@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
     media::card::Icon,
     zipper::{
         collision,
-        geo::{self, Instance, Kind, is_sky, is_sky_part},
+        geo::{self, At, Instance, Kind, is_sky, is_sky_part},
         model::Chunk,
         package::{Model, Package, Role},
         points::{self, Point},
@@ -225,6 +225,13 @@ pub struct Item {
 type Meshes = HashMap<(String, usize), Option<Arc<Mesh>>>;
 type Pictures = Mutex<HashMap<(String, Option<String>), Option<Arc<Picture>>>>;
 
+/// Where things are in a scene, made when first asked for.
+#[derive(Default)]
+struct Index {
+    items: OnceLock<HashMap<Target, usize>>,
+    instances: OnceLock<HashMap<At, usize>>,
+}
+
 pub struct Scene {
     pub items: Vec<Item>,
     pub instances: Vec<Instance>,
@@ -233,6 +240,7 @@ pub struct Scene {
     pub max: Vec3,
     meshes: Meshes,
     pictures: Arc<Pictures>,
+    index: Index,
     /// What it was made from, to see what of it another one can keep.
     package: Arc<Package>,
 }
@@ -306,7 +314,7 @@ impl Scene {
         let grid = aimaps.and_then(|d| points::grid(d));
         for (n, point) in points.iter().enumerate() {
             items.push(Item {
-                mesh: Arc::new(marker(point.kind)),
+                mesh: Arc::new(marker(point)),
                 matrix: compose(point_position(point, grid.as_ref()), 0., 1.),
                 layer: Layer::Points,
                 target: Target::Point(n),
@@ -328,6 +336,7 @@ impl Scene {
             max,
             meshes,
             pictures,
+            index: Index::default(),
             package: Arc::new(p.clone()),
         })
     }
@@ -351,6 +360,7 @@ impl Scene {
             max: [1.; 3],
             meshes: HashMap::new(),
             pictures: before.map(|b| b.kept(p).1).unwrap_or_default(),
+            index: Index::default(),
             package: Arc::new(p.clone()),
         }
     }
@@ -365,6 +375,7 @@ impl Scene {
             max: self.max,
             meshes: HashMap::new(),
             pictures: self.pictures.clone(),
+            index: Index::default(),
             package: self.package.clone(),
         }
     }
@@ -397,6 +408,7 @@ impl Scene {
             max,
             meshes: HashMap::new(),
             pictures,
+            index: Index::default(),
             package: Arc::new(p.clone()),
         })
     }
@@ -507,6 +519,7 @@ impl Scene {
             max,
             meshes: HashMap::new(),
             pictures: Arc::default(),
+            index: Index::default(),
             package: Arc::new(Package::empty()),
         }
     }
@@ -554,12 +567,27 @@ impl Scene {
             max,
             meshes: HashMap::new(),
             pictures: pictures.clone(),
+            index: Index::default(),
             package: Arc::new(p.clone()),
         }
     }
 
     pub fn item(&self, target: &Target) -> Option<usize> {
-        self.items.iter().position(|i| i.target == *target)
+        let all = self.index.items.get_or_init(|| {
+            // Of several the first, which is put in last.
+            let all = self.items.iter().enumerate().rev();
+            all.map(|(n, i)| (i.target, n)).collect()
+        });
+        all.get(target).copied()
+    }
+
+    /// The instance that edits call so.
+    pub fn instance(&self, at: At) -> Option<usize> {
+        let all = self.index.instances.get_or_init(|| {
+            let all = self.instances.iter().enumerate().rev();
+            all.map(|(n, i)| (i.at, n)).collect()
+        });
+        all.get(&at).copied()
     }
 }
 
@@ -890,15 +918,15 @@ fn holds(t: &[Vec3; 3], p: Vec3) -> bool {
     (0..3).all(|i| dot(cross(sub(t[(i + 1) % 3], t[i]), sub(p, t[i])), n) >= 0.)
 }
 
-/// A pin that stands at a point: green for a start, blue for a waypoint.
-fn marker(kind: points::Kind) -> Mesh {
-    let [r, g, b] = match kind {
-        points::Kind::Start => [0.27, 0.65, 0.34],
-        points::Kind::Waypoint => [0.24, 0.55, 1.],
-        _ => [0.7, 0.7, 0.7],
-    };
+/// How tall the pin of a point is.
+pub const PIN: f32 = 4.;
+
+/// A pin that stands at a point, in the colour the point has on the radar.
+fn marker(point: &Point) -> Mesh {
+    let color = crate::radar::color_of(point);
+    let [r, g, b] = [16, 8, 0].map(|k| (color >> k & 255) as f32 / 255.);
     let tops = [
-        [0., 4., 0.],
+        [0., PIN, 0.],
         [1., 3., 0.],
         [0., 3., 1.],
         [-1., 3., 0.],
