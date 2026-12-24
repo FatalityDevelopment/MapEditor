@@ -801,9 +801,21 @@ mod tests {
             move |_, _| view.clone().into_any_element(),
         );
         cx.run_until_parked();
+        let (map, view) = cx.update(|_, cx| {
+            let view = page.read(cx).view().expect("the map is open");
+            // Off to where the other map has nothing to see.
+            view.update(cx, |v, _| v.screen.camera.eye = [1e6; 3]);
+            (maps::list(cx)[0].clone(), view)
+        });
+        let plan = |cx: &VisualTestContext| map.read_with(cx, |m, _| m.plan.clone());
+        let before = plan(cx).expect("drawn from above");
         let args = json!({ "map": "MP7DEM" });
         let now = json(call(cx, "assets_choose_map", args));
         assert_eq!(now["map"], "MP7DEM");
+        // The other map is looked at whole, and has its own picture from above.
+        assert!(view.read_with(cx, |v, _| v.screen.camera.eye[0] < 1e5));
+        let after = plan(cx).expect("drawn from above");
+        assert_ne!(after.stamp, before.stamp);
         let op = json!({ "op": "moveInstance", "placedIndex": 1, "position": [1, 2, 3] });
         call(cx, "assets_edit", json!({ "op": op })).unwrap();
         let scene = json(call(cx, "assets_map_scene", json!({})));
@@ -914,6 +926,131 @@ mod tests {
         cx.simulate_keystrokes("delete");
         rest(cx);
         assert_eq!(count(cx), more - 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_minimap_and_the_marks_go_to_what_they_show(cx: &mut TestAppContext) {
+        use map_editor::radar::Mark;
+        start(cx);
+        let folder = Folder::new("studio-minimap");
+        let path = folder.zdb();
+        let (page, cx) = cx.add_window_view(|window, cx| page::MapPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1300.), px(800.)));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(600));
+            cx.run_until_parked();
+        };
+        rest(cx);
+        rest(cx);
+        let map = cx.update(|_, cx| maps::list(cx)[0].clone());
+        let (view, minimap) = page.read_with(cx, |p, _| (p.view().unwrap(), p.minimap()));
+        if !minimap.read_with(cx, |m, _| m.on) {
+            minimap.update(cx, |m, cx| m.toggle(cx));
+        }
+        if minimap.read_with(cx, |m, _| m.north_up) {
+            minimap.update(cx, |m, cx| m.turn_north_up(cx));
+        }
+        rest(cx);
+        let dial = |cx: &mut VisualTestContext| minimap.read_with(cx, |m, cx| m.dial(cx).unwrap());
+        // The camera starts beside the map, which is all on it nevertheless.
+        let now = dial(cx);
+        for x in [-90., 90.] {
+            let [x, y] = now.at(x, 0., 100.);
+            assert!(x.hypot(y) < 100., "{now:?}");
+        }
+        let middle = cx
+            .debug_bounds("map-minimap")
+            .expect("it is drawn")
+            .center();
+        let on = |[x, y]: [f32; 2]| middle + point(px(x), px(y));
+
+        // A click on a start selects it, and has it in the middle of the view.
+        let blip = map.read_with(cx, |m, _| {
+            let all = &m.notes.as_ref().unwrap().blips;
+            let is = |m: Mark| !matches!(m, Mark::Objective | Mark::Action);
+            all.iter().find(|b| is(b.mark)).unwrap().clone()
+        });
+        cx.simulate_click(on(now.at(blip.x, blip.z, 100.)), Modifiers::default());
+        rest(cx);
+        view.read_with(cx, |v, cx| {
+            assert!(matches!(v.selected[..], [things::Pick::Point(_)]));
+            assert_eq!(v.selected_places(cx), [[blip.x, blip.z]]);
+            let [w, h] = v.screen.size().map(|s| s as f32 / 2.);
+            let scene = v.scene(cx).unwrap();
+            let at = position_of(&scene.items[v.selected[0].item(&scene).unwrap()].matrix);
+            let [x, y, _] = v.screen.camera.project(at, v.screen.size()).unwrap();
+            assert!((x - w).abs() < 2. && (y - h).abs() < 2., "{x} {y}");
+        });
+
+        // A drag takes the camera along, and the radar stays under the mouse until it is let go.
+        let eye = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.screen.camera.eye);
+        let far = |cx: &mut VisualTestContext| {
+            let (d, notes) = (dial(cx), map.read_with(cx, |m, _| m.notes.clone().unwrap()));
+            let free = |at: &[f32; 2]| d.near(&notes.blips, *at, 100., 8.).is_empty();
+            let mut all = (0..36).map(|i| (i as f32 * 0.175).sin_cos());
+            all.find_map(|(s, c)| Some([s * 60., c * 60.]).filter(free))
+                .expect("somewhere without a blip")
+        };
+        let from = far(cx);
+        let before = dial(cx);
+        cx.simulate_mouse_down(on(from), MouseButton::Left, Modifiers::default());
+        let first = eye(cx);
+        cx.simulate_mouse_move(on([0., 0.]), Some(MouseButton::Left), Modifiers::default());
+        assert_ne!(eye(cx), first);
+        assert_eq!(dial(cx), before);
+        cx.simulate_mouse_up(on([0., 0.]), MouseButton::Left, Modifiers::default());
+        rest(cx);
+        assert!(!view.read_with(cx, |v, _| v.is_pressed()));
+        // The corners beside the round go nowhere.
+        let still = eye(cx);
+        cx.simulate_click(on([-92., -92.]), Modifiers::default());
+        assert_eq!(eye(cx), still);
+        // Nearer, but not without end.
+        let wide = dial(cx).range;
+        minimap.update(cx, |m, cx| m.zoom(0.7, cx));
+        assert!(dial(cx).range < wide);
+        minimap.update(cx, |m, cx| {
+            m.zoom(1e-9, cx);
+            m.turn_north_up(cx)
+        });
+        assert!(dial(cx).range > 10. && dial(cx).yaw == 0.);
+        minimap.update(cx, |m, cx| m.turn_north_up(cx));
+
+        // A click on a mark opens what it is of, and leaves the selection as it is.
+        view.update(cx, |v, cx| v.frame_all(cx));
+        rest(cx);
+        let mark = view.read_with(cx, |v, cx| {
+            let marks = v.marks_in_sight(cx);
+            let [x, y] = marks.first().expect("a mark").at;
+            v.screen.bounds.get().unwrap().origin + point(px(x), px(y - 6.))
+        });
+        let selected = view.read_with(cx, |v, _| v.selected.clone());
+        assert!(!selected.is_empty());
+        cx.simulate_click(mark, Modifiers::default());
+        rest(cx);
+        page.read_with(cx, |p, _| {
+            assert!(matches!(
+                p.beside,
+                page::Beside::Mission | page::Beside::Actions
+            ))
+        });
+        assert_eq!(view.read_with(cx, |v, _| v.selected.clone()), selected);
+
+        // The picture of the map follows an edit of what stands on it.
+        let plan = map.read_with(cx, |m, _| m.plan.as_ref().unwrap().stamp);
+        view.update(cx, |v, cx| {
+            let scene = v.scene(cx).unwrap();
+            let crate_ = things::Pick::of(&scene, map_editor::scene::Target::Instance(1));
+            v.select(crate_.into_iter().collect(), cx);
+            v.move_by([20., 0., 0.], cx);
+        });
+        rest(cx);
+        rest(cx);
+        assert_ne!(
+            map.read_with(cx, |m, _| m.plan.as_ref().unwrap().stamp),
+            plan
+        );
     }
 
     #[gpui_kit::test]

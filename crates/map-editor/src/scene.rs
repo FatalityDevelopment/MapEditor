@@ -306,7 +306,7 @@ impl Scene {
         let grid = aimaps.and_then(|d| points::grid(d));
         for (n, point) in points.iter().enumerate() {
             items.push(Item {
-                mesh: Arc::new(marker(point.kind)),
+                mesh: Arc::new(marker(point)),
                 matrix: compose(point_position(point, grid.as_ref()), 0., 1.),
                 layer: Layer::Points,
                 target: Target::Point(n),
@@ -890,15 +890,15 @@ fn holds(t: &[Vec3; 3], p: Vec3) -> bool {
     (0..3).all(|i| dot(cross(sub(t[(i + 1) % 3], t[i]), sub(p, t[i])), n) >= 0.)
 }
 
-/// A pin that stands at a point: green for a start, blue for a waypoint.
-fn marker(kind: points::Kind) -> Mesh {
-    let [r, g, b] = match kind {
-        points::Kind::Start => [0.27, 0.65, 0.34],
-        points::Kind::Waypoint => [0.24, 0.55, 1.],
-        _ => [0.7, 0.7, 0.7],
-    };
+/// How tall the pin of a point is.
+pub const PIN: f32 = 4.;
+
+/// A pin that stands at a point, in the colour the point has on the radar.
+fn marker(point: &Point) -> Mesh {
+    let color = crate::radar::color_of(point);
+    let [r, g, b] = [16, 8, 0].map(|k| (color >> k & 255) as f32 / 255.);
     let tops = [
-        [0., 4., 0.],
+        [0., PIN, 0.],
         [1., 3., 0.],
         [0., 3., 1.],
         [-1., 3., 0.],
