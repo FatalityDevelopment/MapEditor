@@ -168,6 +168,18 @@ impl Default for Options {
     }
 }
 
+/// How much things differ from one another once they are varied.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Varies {
+    /// Degrees to either side.
+    pub turn: f32,
+    /// From this many times the size they have to this many.
+    pub scale: [f32; 2],
+}
+
+/// The most things one step copies.
+const MOST: usize = 2000;
+
 /// What a stroke of the brush has done until now.
 pub struct Stroke {
     pub taken: Vec<Vec3>,
@@ -556,9 +568,67 @@ impl Viewport {
     /// Copies what is selected to beside it, and selects the copies.
     pub fn duplicate(&mut self, cx: &mut Context<Self>) {
         let Some(scene) = self.scene(cx) else { return };
-        let mut things = self.chosen(&scene);
+        let beside = |(p, _, mut m): (Pick, usize, Matrix)| {
+            m[12] += 2.;
+            (p, m)
+        };
+        let copies = self.chosen(&scene).into_iter().map(beside).collect();
+        if let Some(wanted) = self.copy_to(&scene, copies, cx) {
+            self.wanted = wanted;
+        }
+    }
+
+    /// Makes copies of what is selected, each a step on from the one before, and selects them all with it.
+    pub fn repeat(&mut self, cx: &mut Context<Self>) {
+        let Some(scene) = self.scene(cx) else { return };
+        let (by, things) = (self.copies, self.chosen(&scene));
+        let Some(pivot) = self.pivot(&things) else {
+            return;
+        };
+        if by.count == 0 || (by.step == [0.; 3] && by.turn == 0.) {
+            let text = "The copies would be in one place: give them a step or a turn.";
+            return notifications::info(cx, text);
+        }
+        let skip: HashSet<usize> = things.iter().map(|(_, i, _)| *i).collect();
+        let steps = arrange::repeat(&by, pivot);
+        let mut copies = Vec::new();
+        for (pick, _, m) in &things {
+            let mut all: Vec<Matrix> = steps.iter().map(|s| multiply(s, m)).collect();
+            if by.ground && pick.kind() != Kind::Flat {
+                let places: Vec<Vec3> = all.iter().map(position_of).collect();
+                let rises = arrange::rises(&scene, position_of(m), &places, &skip);
+                for (m, up) in all.iter_mut().zip(rises) {
+                    m[13] += up;
+                }
+            }
+            copies.extend(all.into_iter().map(|m| (pick.clone(), m)));
+        }
+        if copies.len() > MOST {
+            let text = format!(
+                "That is {} things at once, and {MOST} is the most: make fewer copies.",
+                copies.len()
+            );
+            return notifications::info(cx, text);
+        }
+        if let Some(mut wanted) = self.copy_to(&scene, copies, cx) {
+            // With the first of each, so that undoing it leaves those selected for another try.
+            wanted.extend(things.into_iter().map(|(p, _, m)| match p {
+                Pick::Placed { model, .. } => (model, position_of(&m)),
+                Pick::Point(name) => (name, position_of(&m)),
+            }));
+            self.wanted = wanted;
+        }
+    }
+
+    /// Copies things to where the matrices say, as one edit. Answers what to select, by name and place.
+    fn copy_to(
+        &mut self,
+        scene: &Scene,
+        mut copies: Vec<(Pick, Matrix)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<(String, Vec3)>> {
         // From the last, as each copy moves what is after it along.
-        things.sort_by_key(|(p, ..)| match p {
+        copies.sort_by_key(|(p, _)| match p {
             Pick::Placed {
                 at: At::Geo(i) | At::Placed(i),
                 ..
@@ -567,9 +637,7 @@ impl Viewport {
         });
         let (mut ops, mut wanted) = (Vec::new(), Vec::new());
         let mut names: Vec<String> = scene.points.iter().map(|p| p.name.clone()).collect();
-        for (pick, _, m) in &things {
-            let mut to = *m;
-            to[12] += 2.;
+        for (pick, to) in &copies {
             match pick {
                 Pick::Placed {
                     at: at @ (At::Geo(_) | At::Placed(_)),
@@ -577,11 +645,11 @@ impl Viewport {
                 } => {
                     let (key, index) = at.key();
                     ops.push(json!({ "op": "duplicateInstance", key: index, "matrix": to }));
-                    wanted.push((model.clone(), position_of(&to)));
+                    wanted.push((model.clone(), position_of(to)));
                 }
                 Pick::Placed { model, .. } => {
                     ops.push(json!({ "op": "addClutter", "model": model, "matrix": to }));
-                    wanted.push((model.clone(), position_of(&to)));
+                    wanted.push((model.clone(), position_of(to)));
                 }
                 Pick::Point(name) => {
                     let Some(p) = scene.points.iter().find(|p| p.name == *name) else {
@@ -590,16 +658,56 @@ impl Viewport {
                     let new = free_name(name, &names);
                     ops.push(
                         json!({ "op": "addPoint", "name": new, "kind": p.kind.name(),
-                        "team": p.team, "position": position_of(&to) }),
+                        "team": p.team, "position": position_of(to) }),
                     );
                     names.push(new.clone());
-                    wanted.push((new, position_of(&to)));
+                    wanted.push((new, position_of(to)));
                 }
             }
         }
         let label = of_many("Copy", ops.len());
-        if self.edit_all(label, ops, cx) {
-            self.wanted = wanted;
+        self.edit_all(label, ops, cx).then_some(wanted)
+    }
+
+    /// Turns and sizes what is selected by chance, each about itself, so that copies do not look alike.
+    pub fn vary(&mut self, cx: &mut Context<Self>) {
+        let Some(scene) = self.scene(cx) else { return };
+        let by = self.varies;
+        let mut things = self.chosen(&scene);
+        things.retain(|(p, ..)| p.kind() != Kind::Flat);
+        for (_, _, m) in &mut things {
+            let degrees = self.chance.between(-by.turn, by.turn);
+            let size = self.chance.between(by.scale[0], by.scale[1]).max(0.01);
+            let own = multiply(&turn([0., 1., 0.], degrees), &compose([0.; 3], 0., size));
+            let at = position_of(m);
+            *m = multiply(&own, m);
+            m[12..15].copy_from_slice(&at);
+        }
+        self.put("Vary", things, cx);
+    }
+
+    /// Puts another model where what is selected is.
+    pub fn replace_model(&mut self, model: &str, cx: &mut Context<Self>) {
+        let Some(scene) = self.scene(cx) else { return };
+        let things = self.chosen(&scene);
+        let placed = |(p, _, m): &(Pick, usize, Matrix)| match p {
+            Pick::Placed { at, .. } => Some((*at, position_of(m))),
+            Pick::Point(_) => None,
+        };
+        let placed: Vec<_> = things.iter().filter_map(placed).collect();
+        let keys: Vec<Value> = placed
+            .iter()
+            .map(|(at, _)| json!({ at.key().0: at.key().1 }))
+            .collect();
+        let op = json!({ "op": "replaceModel", "model": model, "things": keys });
+        if self
+            .edit(&op, cx)
+            .is_some_and(|answer| answer["replaced"] != 0)
+        {
+            // What was hidden may now be known by another number.
+            self.unseen.clear();
+            let new = placed.into_iter().map(|(_, at)| (model.to_owned(), at));
+            self.wanted = new.collect();
         }
     }
 

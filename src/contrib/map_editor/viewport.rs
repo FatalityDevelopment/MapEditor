@@ -11,7 +11,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgba,
 };
 use map_editor::{
-    arrange::{self, Chance},
+    arrange::{self, Chance, Repeat},
     gizmo::{self, Gizmo, Handle, Steps, Tool},
     guest::Outline,
     matrix::{Matrix, Vec3, axes_of, compose, multiply, position_of},
@@ -25,7 +25,7 @@ use map_editor::{
 use super::{
     maps::Map,
     screen::{self, CLICK, Glide, OUTLINE, Screen, Viewed},
-    things::{Options, Pick, Pivot, Placing, Snap, Stroke, part_of},
+    things::{Options, Pick, Pivot, Placing, Snap, Stroke, Varies, part_of},
 };
 use serde_json::json;
 
@@ -109,6 +109,9 @@ pub struct Viewport {
     pub unseen: Vec<Pick>,
     pub mode: Mode,
     pub options: Options,
+    /// How copies follow one another, and how much things are varied.
+    pub copies: Repeat,
+    pub varies: Varies,
     pub stroke: Option<Stroke>,
     pub chance: Chance,
     pub pivoting: Pivot,
@@ -171,6 +174,16 @@ impl Viewport {
             unseen: Vec::new(),
             mode: Mode::Select,
             options: Options::default(),
+            copies: Repeat {
+                count: 5,
+                step: [8., 0., 0.],
+                turn: 0.,
+                ground: true,
+            },
+            varies: Varies {
+                turn: 180.,
+                scale: [0.9, 1.1],
+            },
             stroke: None,
             chance: Chance(0x9E37_79B9_7F4A_7C15),
             pivoting: Pivot::Middle,

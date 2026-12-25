@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::{
-    matrix::{Matrix, Vec3, compose, multiply, position_of, turn},
+    matrix::{Matrix, Vec3, about, compose, multiply, position_of, turn},
     scene::{Layer, Scene, Target, cross, dot, length, sub},
     zipper::geo::At,
 };
@@ -66,6 +66,62 @@ pub fn align(boxes: &[[Vec3; 2]], axis: usize, how: Align) -> Vec<f32> {
         }
     }
     out
+}
+
+/// How copies of things follow one another: each a step on from the one before, and turned from it. The step turns along,
+/// so steps with a turn go round, and those that also go up are a spiral stair.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Repeat {
+    /// How many copies, without the first.
+    pub count: usize,
+    pub step: Vec3,
+    /// Degrees about Y.
+    pub turn: f32,
+    /// Copies stand as high above the ground as what they are of.
+    pub ground: bool,
+}
+
+/// The most copies made at once.
+pub const COPIES: usize = 500;
+
+/// What brings things to where each copy of them is, `pivot` being where they turn about.
+pub fn repeat(by: &Repeat, pivot: Vec3) -> Vec<Matrix> {
+    let mut at = pivot;
+    (1..=by.count.min(COPIES))
+        .map(|n| {
+            // Not turned a bit more each time, which would add up.
+            let along = turn([0., 1., 0.], by.turn * (n - 1) as f32);
+            let step = crate::matrix::apply_direction(&along, by.step);
+            at = std::array::from_fn(|k| at[k] + step[k]);
+            let mut m = about(pivot, &turn([0., 1., 0.], by.turn * n as f32));
+            for k in 0..3 {
+                m[12 + k] += at[k] - pivot[k];
+            }
+            m
+        })
+        .collect()
+}
+
+/// How far the ground rises from under `from` to under each of `places`, followed from one to the next so that it is not
+/// lost to what is over it. Where there is none it stays as it was.
+pub fn rises(scene: &Scene, from: Vec3, places: &[Vec3], skip: &HashSet<usize>) -> Vec<f32> {
+    let under = |[x, _, z]: Vec3, high: f32| scene.ground([x, high, z], skip).map(|g| g.y);
+    let Some(first) = under(from, from[1] + 1.) else {
+        return vec![0.; places.len()];
+    };
+    let (mut last, mut before) = (first, from);
+    places
+        .iter()
+        .map(|p| {
+            // As steep as 45 degrees up.
+            let far = (p[0] - before[0]).hypot(p[2] - before[2]);
+            if let Some(y) = under(*p, last + far.max(4.)) {
+                last = y;
+            }
+            before = *p;
+            last - first
+        })
+        .collect()
 }
 
 /// The turn that stands something on a slope: its up along `normal`.
@@ -294,6 +350,53 @@ mod tests {
         assert_eq!(align(&boxes, 0, Align::High), [10., 7., 0.]);
         assert_eq!(align(&boxes, 0, Align::Middle), [5., 2., -5.]);
         assert_eq!(align(&boxes, 0, Align::Spread), [0., 2., 0.]);
+    }
+
+    #[test]
+    fn copies_go_on_in_a_row_and_round() {
+        let by = Repeat {
+            count: 3,
+            step: [4., 1., 0.],
+            turn: 0.,
+            ground: false,
+        };
+        let at = |m: &Matrix, p: Vec3| crate::matrix::apply(m, p);
+        let near = |a: Vec3, b: Vec3| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3);
+        let row = repeat(&by, [9., 9., 9.]);
+        assert_eq!(row.len(), 3);
+        assert!(near(at(&row[2], [1., 2., 3.]), [13., 5., 3.]));
+        // Four steps with a quarter turn each are back where they began, and three are not.
+        let pivot = [10., 0., 20.];
+        let square = Repeat {
+            count: 4,
+            step: [4., 0., 0.],
+            turn: 90.,
+            ..by
+        };
+        let round = repeat(&square, pivot);
+        assert!(near(at(&round[3], pivot), pivot) && !near(at(&round[2], pivot), pivot));
+        assert!(near(at(&round[3], [11., 0., 20.]), [11., 0., 20.]));
+        assert!(near(at(&round[0], pivot), [14., 0., 20.]));
+        let many = Repeat {
+            count: 1_000_000,
+            ..by
+        };
+        assert_eq!(repeat(&many, pivot).len(), COPIES);
+    }
+
+    #[test]
+    fn copies_follow_the_ground() {
+        let s = hills("follow", 60, 0);
+        let none = HashSet::new();
+        let ground = |x: f32| s.ground([x, 1e5, 300.], &none).unwrap().y;
+        let places: Vec<Vec3> = (1..40).map(|i| [100. + i as f32 * 5., 0., 300.]).collect();
+        let first = [100., ground(100.) + 2., 300.];
+        for (p, up) in places.iter().zip(rises(&s, first, &places, &none)) {
+            assert!((up - (ground(p[0]) - ground(100.))).abs() < 1e-3, "{p:?}");
+        }
+        // Off the map it stays as it was last.
+        let off = rises(&s, first, &[places[3], [-500., 0., 0.]], &none);
+        assert_eq!(off[0], off[1]);
     }
 
     /// Hills of `wide` by `wide` squares, with crates about them.

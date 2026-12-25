@@ -348,6 +348,86 @@ fn clear_map(p: &Package, op: &Value) -> Res<(String, Changed, Value)> {
     Ok(("Clear the map".into(), changed, answer))
 }
 
+/// Puts another model where props and clutter are, all of them at once: each replaced alone would move the others' places
+/// in the lists along.
+fn replace_model(p: &Package, op: &Value) -> Res<(String, Changed, Value)> {
+    let model = text(op, "model")?;
+    let model = p
+        .resolve(model)
+        .ok_or_else(|| format!("The package has no model {model}."))?;
+    let things = list(op, "things", At::of)?;
+    let all = p.instances()?;
+    let (mut props, mut clutter) = (Vec::new(), Vec::new());
+    for at in &things {
+        let i = all
+            .iter()
+            .find(|i| i.at == *at && matches!(i.kind, Kind::Reference | Kind::Clutter))
+            .ok_or_else(|| format!("{} {} is not a prop or clutter.", at.key().0, at.key().1))?;
+        // What has the model already stays as it is.
+        if i.model.eq_ignore_ascii_case(&model.name) {
+            continue;
+        }
+        match i.at {
+            At::Clutter(n) => clutter.push((n, i.matrix)),
+            At::Geo(n) => props.push((n, i)),
+            At::Placed(_) => {}
+        }
+    }
+    if things.is_empty() {
+        return Err("This edit needs \"things\", [{geoIndex} or {clutterIndex}].".into());
+    }
+    let mut package = p.clone();
+    let mut names: Vec<String> = Vec::new();
+    let mut put = |package: &mut Package, changed: Changed| -> Res<()> {
+        for (name, data) in changed {
+            package.replace(&name, data.into())?;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok(())
+    };
+    // From the last: a new one goes to the end of what it is under, after those still to come.
+    props.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    props.dedup_by_key(|(n, _)| *n);
+    for (n, was) in &props {
+        let file = p.map_file()?.name.clone();
+        let s = Scene::new(package.file(&file)?.zed()?);
+        let to = local(&s, *n, &was.matrix)?;
+        // One that was named for its model is named for the new one; the map's actions know the others by theirs.
+        let name = (!was.name.eq_ignore_ascii_case(&was.model)).then_some(was.name.as_str());
+        let (changed, _) = edits::place_model(&package, &file, *n, &model.name, &to, name)?;
+        put(&mut package, changed)?;
+        let changed = edits::delete_node(&package, &file, *n)?;
+        put(&mut package, changed)?;
+    }
+    // Clutter is in groups by its model, so a new one can come before those it is for.
+    clutter.sort_by_key(|(n, _)| *n);
+    clutter.dedup_by_key(|(n, _)| *n);
+    let mut old: Vec<usize> = clutter.iter().map(|(n, _)| *n).collect();
+    for (_, matrix) in &clutter {
+        let (changed, at) = edits::add_clutter(&package, &model.name, matrix)?;
+        put(&mut package, changed)?;
+        for n in old.iter_mut().filter(|n| **n >= at) {
+            *n += 1;
+        }
+    }
+    if !old.is_empty() {
+        let changed = edits::delete_clutters(&package, &old)?;
+        put(&mut package, changed)?;
+    }
+    let changed = names
+        .into_iter()
+        .map(|n| Ok((n.clone(), package.file(&n)?.data.to_vec())))
+        .collect::<Res<_>>()?;
+    let count = props.len() + clutter.len();
+    let label = match count {
+        1 => format!("Replace a thing with {}", model.name),
+        n => format!("Replace {n} things with {}", model.name),
+    };
+    Ok((label, changed, json!({ "replaced": count })))
+}
+
 /// What one edit does: its label, the files it changes, and what it answers.
 pub fn make(p: &Package, op: &Value) -> Res<(String, Changed, Value)> {
     let none = || json!({});
@@ -435,6 +515,7 @@ pub fn make(p: &Package, op: &Value) -> Res<(String, Changed, Value)> {
                 json!({ "newGeoIndex": at, "template": from }),
             ))
         }
+        "replaceModel" => replace_model(p, op),
         "deleteInstance" => {
             let (f, s) = scene()?;
             let i = node(&s, index(op, "geoIndex")?)?;
