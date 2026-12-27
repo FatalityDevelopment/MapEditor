@@ -24,6 +24,9 @@ time: starting it again opens the files in the one that is open.
 - Ctrl+A selects everything placed, Shift+click in the list all rows between. Ctrl and the arrows move the selection a
   step of the grid, as the view is turned, Ctrl+Page Up and Page Down up and down. What is pasted where the original is
   not in sight comes to the middle of the view. The View and Snap menus are as they were left when a map is opened.
+- The Item panel makes copies of what is selected in a row, each a step on from the one before: with a turn they go round,
+  with a step up too they are a spiral stair, and they follow the ground when asked. Vary turns and sizes things by
+  chance, and Replace… puts another model where they are, with their names, so that the map's actions still find them.
 - N is the minimap. It turns with the view or keeps north up, the wheel goes nearer and farther, and the mouse on a mark
   says what it is. A click on a mark goes to it and selects or opens it; a click elsewhere goes there, and a drag takes
   the camera along. The marks of actions and objectives in the view open what they are of; several in one place are one,

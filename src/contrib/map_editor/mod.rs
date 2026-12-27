@@ -1297,6 +1297,132 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn things_are_repeated_varied_and_replaced(cx: &mut TestAppContext) {
+        use map_editor::{
+            arrange::Repeat,
+            matrix::{scale_of, yaw_of},
+            scene::Target,
+        };
+        start(cx);
+        let folder = Folder::new("studio-repeat");
+        let path = folder.zdb();
+        let (page, cx) = cx.add_window_view(|window, cx| page::MapPage::new(path, window, cx));
+        cx.simulate_resize(size(px(1000.), px(1200.)));
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        rest(cx);
+        let map = cx.update(|_, cx| maps::list(cx)[0].clone());
+        let view = page.read_with(cx, |p, _| p.view().expect("the map is open"));
+        let count = |cx: &mut VisualTestContext| {
+            map.read_with(cx, |m, _| m.session.package.instances().unwrap().len())
+        };
+        let steps =
+            |cx: &mut VisualTestContext| map.read_with(cx, |m, _| m.session.steps().0.len());
+        let chosen = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| v.chosen(&v.scene(cx).unwrap()))
+        };
+        let had = count(cx);
+        let model = view.update(cx, |v, cx| {
+            let scene = v.scene(cx).unwrap();
+            let pick = things::Pick::of(&scene, Target::Instance(1));
+            v.select(pick.into_iter().collect(), cx);
+            v.copies = Repeat {
+                count: 7,
+                step: [6., 0., 0.],
+                turn: 45.,
+                ground: true,
+            };
+            scene.instances[1].model.clone()
+        });
+        rest(cx);
+        let first = chosen(cx)[0].2;
+
+        // A ring in one step, selected whole with the first.
+        view.update(cx, |v, cx| v.repeat(cx));
+        rest(cx);
+        assert_eq!((count(cx), steps(cx)), (had + 7, 1));
+        let ring = chosen(cx);
+        assert_eq!(ring.len(), 8);
+        let yaws: std::collections::HashSet<i32> = ring
+            .iter()
+            .map(|t| yaw_of(&t.2).round().rem_euclid(360.) as i32)
+            .collect();
+        assert_eq!(yaws.len(), 8);
+        assert!(ring.iter().all(|t| (t.2[13] - first[13]).abs() < 1e-3));
+
+        // Undone, the first is still selected.
+        map.update(cx, |m, cx| m.undo(cx)).unwrap();
+        rest(cx);
+        assert_eq!((count(cx), chosen(cx).len()), (had, 1));
+        // Copies in one place are not made.
+        view.update(cx, |v, cx| {
+            (v.copies.step, v.copies.turn) = ([0.; 3], 0.);
+            v.repeat(cx);
+        });
+        rest(cx);
+        assert_eq!(count(cx), had);
+
+        // Varied, they stay where they are.
+        view.update(cx, |v, cx| {
+            (v.copies.step, v.varies.scale) = ([6., 0., 0.], [0.5, 2.]);
+            v.repeat(cx);
+        });
+        rest(cx);
+        let row = chosen(cx);
+        view.update(cx, |v, cx| v.vary(cx));
+        rest(cx);
+        let varied = chosen(cx);
+        for (a, b) in row.iter().zip(&varied) {
+            assert_eq!(position_of(&a.2), position_of(&b.2));
+            let size = scale_of(&b.2) / scale_of(&a.2);
+            assert!((0.49..2.01).contains(&size), "{size}");
+        }
+        assert!(row.iter().zip(&varied).any(|(a, b)| a.2 != b.2));
+
+        // Another model takes their places, and is what is selected.
+        let other = if model == "tree" { "crate" } else { "tree" };
+        view.update(cx, |v, cx| v.replace_model(other, cx));
+        rest(cx);
+        let now = chosen(cx);
+        assert_eq!((now.len(), count(cx)), (row.len(), had + 7));
+        for t in &now {
+            assert!(matches!(&t.0, things::Pick::Placed { model, .. } if model == other));
+            assert!(varied.iter().any(|v| v.2 == t.2));
+        }
+        map.update(cx, |m, cx| m.go_to_step(0, cx)).unwrap();
+        rest(cx);
+
+        // What was typed counts when the button is clicked without Enter, whether the window is told of it or not.
+        for (active, copies) in [(false, 3), (true, 4)] {
+            if active {
+                cx.update(|window, _| window.activate_window());
+            }
+            view.update(cx, |v, cx| {
+                let scene = v.scene(cx).unwrap();
+                let pick = things::Pick::of(&scene, Target::Instance(1));
+                v.select(pick.into_iter().collect(), cx);
+            });
+            rest(cx);
+            let field = cx.debug_bounds("field-Count").expect("the panel");
+            let at = field.origin + point(px(100.), field.size.height / 2.);
+            cx.simulate_click(at, Modifiers::default());
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(&copies.to_string());
+            let button = cx.debug_bounds("map-copies").expect("the button").center();
+            cx.simulate_click(button, Modifiers::default());
+            rest(cx);
+            assert_eq!(count(cx), had + copies, "active: {active}");
+            map.update(cx, |m, cx| m.go_to_step(0, cx)).unwrap();
+            rest(cx);
+        }
+        rest(cx);
+        assert!(!page.read_with(cx, |p, cx| p.is_dirty(cx)));
+    }
+
+    #[gpui_kit::test]
     fn a_model_is_changed_on_its_page(cx: &mut TestAppContext) {
         use map_editor::sculpt::Level;
         use model_view::Does;

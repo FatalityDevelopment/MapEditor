@@ -9,10 +9,14 @@ use gpui_kit::{
 };
 use map_editor::{
     actions::{self, Fields as Row, Kind},
-    arrange::Align,
+    arrange::{Align, COPIES, Repeat},
     prefabs,
     scene::{Scene, Target},
-    zipper::{geo::At, points},
+    zipper::{
+        geo::At,
+        package::{Model, ModelKind},
+        points,
+    },
 };
 use serde_json::{Value, json};
 
@@ -21,7 +25,7 @@ use super::{
     maps::{self, Map, Notes},
     page::{Beside, MapPage},
     screen::Viewed,
-    things::{Options, Pick, Placing},
+    things::{Options, Pick, Placing, Varies},
     viewport::{CHANNEL, Mode, Viewport},
 };
 use crate::{
@@ -185,9 +189,208 @@ impl MapPage {
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.save_prefab(window, cx))),
                 );
+            // Those of other games take fewer edits.
+            let tools = match map.read(cx).session.package.guest {
+                Some(_) => tools,
+                None => tools.child(
+                    tip(
+                        button("map-replace", icons::ARROW_SWAP, "Replace…"),
+                        "Put another model where it is, with the same place, turn, size and name",
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.replace_model(window, cx))),
+                ),
+            };
             out.push(tools.into_any_element());
         }
+        out.push(self.copies(view, window, cx));
+        if things.iter().any(|t| matches!(t.0, Pick::Placed { .. })) {
+            out.push(self.varies(view, window, cx));
+        }
         out
+    }
+
+    /// Copies of what is selected in a row, or round.
+    fn copies(
+        &mut self,
+        view: &Entity<Viewport>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let by = view.read(cx).copies;
+        let set = |f: fn(&mut Repeat, f32)| {
+            let view = view.clone();
+            move |v: f32, _: &mut Window, cx: &mut App| {
+                view.update(cx, |w, cx| {
+                    f(&mut w.copies, v);
+                    cx.notify();
+                })
+            }
+        };
+        let f = &mut self.fields;
+        let count = f.number(
+            "copies/count",
+            by.count as f32,
+            window,
+            cx,
+            set(|r, v| r.count = v.round().clamp(1., COPIES as f32) as usize),
+        );
+        let step = [
+            f.number(
+                "copies/x",
+                by.step[0],
+                window,
+                cx,
+                set(|r, v| r.step[0] = v),
+            ),
+            f.number(
+                "copies/y",
+                by.step[1],
+                window,
+                cx,
+                set(|r, v| r.step[1] = v),
+            ),
+            f.number(
+                "copies/z",
+                by.step[2],
+                window,
+                cx,
+                set(|r, v| r.step[2] = v),
+            ),
+        ];
+        let turn = f.number("copies/turn", by.turn, window, cx, set(|r, v| r.turn = v));
+        let ground = {
+            let view = view.clone();
+            move |on: bool, _: &mut Window, cx: &mut App| {
+                view.update(cx, |w, cx| {
+                    w.copies.ground = on;
+                    cx.notify();
+                })
+            }
+        };
+        let make = page::tool(
+            "map-copies",
+            icons::COPY,
+            Some("Make Copies".into()),
+            true,
+            false,
+        );
+        let view = view.clone();
+        section("Copies")
+            .child(labeled("Count", count))
+            .child(labeled("Step", row(step)))
+            .child(labeled("Turn each", turn))
+            .child(tick("map-copies-ground", "Follow the ground", by.ground, ground))
+            .child(
+                div().flex().child(
+                    tip(
+                        make,
+                        "Each a step on from the one before. With a turn they go round: 7 with 45 degrees close a ring.",
+                    )
+                    .debug_selector(|| "map-copies".into())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.fields.settle("copies/", window, cx);
+                        view.update(cx, |v, cx| v.repeat(cx));
+                    })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// Turns and sizes by chance.
+    fn varies(
+        &mut self,
+        view: &Entity<Viewport>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let by = view.read(cx).varies;
+        let set = |f: fn(&mut Varies, f32)| {
+            let view = view.clone();
+            move |v: f32, _: &mut Window, cx: &mut App| {
+                view.update(cx, |w, cx| {
+                    f(&mut w.varies, v);
+                    cx.notify();
+                })
+            }
+        };
+        let f = &mut self.fields;
+        let turn = f.number(
+            "vary/turn",
+            by.turn,
+            window,
+            cx,
+            set(|o, v| o.turn = v.abs().min(180.)),
+        );
+        let sizes = [
+            f.number(
+                "vary/low",
+                by.scale[0],
+                window,
+                cx,
+                set(|o, v| {
+                    o.scale[0] = v.clamp(0.01, 100.);
+                    o.scale[1] = o.scale[1].max(o.scale[0]);
+                }),
+            ),
+            f.number(
+                "vary/high",
+                by.scale[1],
+                window,
+                cx,
+                set(|o, v| {
+                    o.scale[1] = v.clamp(0.01, 100.);
+                    o.scale[0] = o.scale[0].min(o.scale[1]);
+                }),
+            ),
+        ];
+        let make = page::tool("map-vary", icons::REFRESH, Some("Vary".into()), true, false);
+        let view = view.clone();
+        section("Vary")
+            .child(labeled("Turn, up to", turn))
+            .child(labeled("Times size", row(sizes)))
+            .child(
+                div().flex().child(
+                    tip(
+                        make,
+                        "Turns and sizes each by chance, so that they do not look alike",
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.fields.settle("vary/", window, cx);
+                        view.update(cx, |v, cx| v.vary(cx));
+                    })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// Asks for the model to put where what is selected is.
+    fn replace_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((map, view)) = self.open.clone() else {
+            return;
+        };
+        let of = |m: &Model| matches!(m.kind, ModelKind::Prop | ModelKind::Library);
+        let all = map.read(cx).session.package.models();
+        let mut names: Vec<String> = all
+            .iter()
+            .filter(|m| of(m))
+            .map(|m| m.name.clone())
+            .collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup();
+        let picks: Rc<[Pick]> = view.read(cx).selected.clone().into();
+        let lines = names.iter().map(|n| (n.clone(), String::new())).collect();
+        super::choose(
+            "Replace with which model?",
+            lines,
+            window,
+            cx,
+            move |i, _, cx| {
+                let Some(model) = names.get(i) else { return };
+                view.update(cx, |v, cx| {
+                    v.with_picks(&picks, cx, |v, cx| v.replace_model(model, cx))
+                });
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

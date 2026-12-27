@@ -878,6 +878,94 @@ mod tests {
     }
 
     #[test]
+    fn another_model_takes_the_place_of_several() {
+        let dir = Folder::new("replace");
+        let mut s = open(&dir);
+        let was = at(&s, "/worldmodel/crate_1");
+        s.edit(&json!({ "op": "batch", "ops": [
+            { "op": "moveInstance", "geoIndex": geo(&was), "yaw": 30, "scale": 2 },
+            { "op": "addClutter", "model": "crate", "position": [5, 0, 5] },
+            { "op": "addClutter", "model": "tree", "position": [6, 0, 6] },
+        ] }))
+        .unwrap();
+        let before = files_of(&s.package);
+        let clutter = |s: &Session| -> Vec<(String, [i32; 3])> {
+            let all = s.package.clutter().unwrap().into_iter();
+            let mut all: Vec<_> = all
+                .map(|c| (c.model, position_of(&c.matrix).map(|v| v.round() as i32)))
+                .collect();
+            all.sort();
+            all
+        };
+        let of = |s: &Session, kind: Kind| -> Vec<Instance> {
+            let all = s.package.instances().unwrap().into_iter();
+            all.filter(|i| i.kind == kind).collect()
+        };
+        let keys = |all: &[Instance]| -> Vec<Value> {
+            all.iter()
+                .map(|i| json!({ i.at.key().0: i.at.key().1 }))
+                .collect()
+        };
+
+        // The new ones go to another group than the old, before it or after it: each still takes the place of its own.
+        for (to, gone) in [("crate", "tree"), ("tree", "crate")] {
+            let all = clutter(&s);
+            let old: Vec<_> = of(&s, Kind::Clutter)
+                .into_iter()
+                .filter(|i| i.model == gone)
+                .collect();
+            assert!(!old.is_empty());
+            let op = json!({ "op": "replaceModel", "model": to, "things": keys(&old) });
+            assert_eq!(s.edit(&op).unwrap()["replaced"], old.len());
+            let mut wanted: Vec<_> = all.into_iter().map(|c| (to.to_owned(), c.1)).collect();
+            wanted.sort();
+            assert_eq!(clutter(&s), wanted);
+            // One of them back, for the next round to have both.
+            s.undo().unwrap();
+            assert_eq!(files_of(&s.package), before);
+        }
+
+        // Only some of a group.
+        let one = of(&s, Kind::Clutter)
+            .into_iter()
+            .find(|i| i.model == "tree");
+        let one = one.unwrap();
+        let op = json!({ "op": "replaceModel", "model": "crate", "things": keys(std::slice::from_ref(&one)) });
+        let mut wanted = clutter(&s);
+        let place = position_of(&one.matrix).map(|v| v.round() as i32);
+        for c in wanted.iter_mut().filter(|c| c.1 == place) {
+            c.0 = "crate".into();
+        }
+        wanted.sort();
+        s.edit(&op).unwrap();
+        assert_eq!(clutter(&s), wanted);
+        s.undo().unwrap();
+
+        // Props keep their places and the names the map's actions know them by.
+        let props = of(&s, Kind::Reference);
+        let op = json!({ "op": "replaceModel", "model": "tree", "things": keys(&props) });
+        assert_eq!(s.edit(&op).unwrap()["replaced"], props.len());
+        let now = of(&s, Kind::Reference);
+        assert_eq!(now.len(), props.len());
+        for p in &props {
+            let n = now.iter().find(|n| n.path == p.path).unwrap();
+            assert_eq!((n.model.as_str(), n.matrix), ("tree", p.matrix));
+        }
+        // They have the model already.
+        let op = json!({ "op": "replaceModel", "model": "tree", "things": keys(&now) });
+        assert_eq!(s.edit(&op).unwrap()["replaced"], 0);
+        for op in [
+            json!({ "op": "replaceModel", "model": "nothing", "things": keys(&now) }),
+            json!({ "op": "replaceModel", "model": "crate", "things": [{ "clutterIndex": 99 }] }),
+            json!({ "op": "replaceModel", "model": "crate" }),
+        ] {
+            assert!(s.edit(&op).is_err());
+        }
+        s.undo().unwrap();
+        assert_eq!(files_of(&s.package), before);
+    }
+
+    #[test]
     fn a_batch_is_one_step_or_nothing() {
         let dir = Folder::new("batch");
         let mut s = open(&dir);

@@ -32,6 +32,24 @@ struct Kept {
 #[derive(Default)]
 pub struct Fields(HashMap<String, Kept>);
 
+/// Hands on what was typed, unless it is what the input showed.
+fn take(
+    state: &Entity<InputState>,
+    shown: &RefCell<String>,
+    enter: &RefCell<Enter>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text = state.read(cx).value().trim().to_owned();
+    if text == *shown.borrow() {
+        return;
+    }
+    shown.replace(text.clone());
+    let enter = enter.borrow().clone();
+    enter(&text, window, cx);
+    window.refresh();
+}
+
 /// A number as the panels write it.
 pub fn number(v: f32) -> String {
     let text = format!("{v:.3}");
@@ -46,6 +64,14 @@ impl Fields {
             k.idle += 1;
             k.idle < 8
         });
+    }
+
+    /// Takes what is typed in the inputs whose keys begin with `keys`, for a button that uses them: it may be clicked
+    /// before the input is told that it was left.
+    pub fn settle(&self, keys: &str, window: &mut Window, cx: &mut App) {
+        for (_, k) in self.0.iter().filter(|(key, _)| key.starts_with(keys)) {
+            take(&k.state, &k.shown, &k.enter, window, cx);
+        }
     }
 
     /// An input that shows `value`. `enter` gets what was typed instead, on Enter or when the input is left. When the
@@ -69,14 +95,7 @@ impl Fields {
                 if !matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     return;
                 }
-                let text = state.read(cx).value().trim().to_owned();
-                if text == *was.borrow() {
-                    return;
-                }
-                was.replace(text.clone());
-                let run = run.borrow().clone();
-                run(&text, window, cx);
-                window.refresh();
+                take(&state, &was, &run, window, cx);
             });
             Kept {
                 state,

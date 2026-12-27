@@ -84,6 +84,8 @@ const EDITS: &str = "Makes one edit, which can be undone; nothing is written to 
 - {op: placeInstance, model, position, yaw?, scale?, name?, templateGeoIndex?}: a new prop of any of the package's models, \
 made from the placed prop nearest to it; answers newGeoIndex\n\
 - {op: deleteInstance, geoIndex}\n\
+- {op: replaceModel, model, things: [{geoIndex} or {clutterIndex}]}: another model where they are, with their places, turns, sizes \
+and names; read the indices again afterwards\n\
 - {op: moveClutter, clutterIndex, position?, yaw?, scale?}, {op: addClutter, model, position, yaw?, scale?} (answers \
 newClutterIndex), {op: deleteClutter, clutterIndex}: trees, bushes, grass and rocks, which have one scale for all directions\n\
 - {op: movePoint, name, position}, {op: setPoint, name, newName?, team?, kind?, position?}, {op: addPoint, name, kind, \
