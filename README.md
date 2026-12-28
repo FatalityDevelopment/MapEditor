@@ -5,18 +5,63 @@
 <h1 align="center">MapEditor</h1>
 
 <p align="center">
-  Edit the maps, models, textures and animations of the SOCOM games and others, in 3D.
+  Edit the maps, models, textures and animations of the SOCOM games and others, in 3D,<br>
+  by hand or with your AI over MCP.
 </p>
 
 <p align="center">
+  <a href="#your-ai-builds-maps-with-you-mcp">AI and MCP</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#using-it">Using it</a> ·
-  <a href="#with-an-ai-agent">With an AI agent</a> ·
   <a href="#the-code">The code</a> ·
   <a href="https://github.com/FatalityDevelopment/CodeDesignerStudio">Code Designer Studio</a>
 </p>
 
 *A SOCOM II map, here in a tab of Code Designer Studio. MapEditor also runs by itself, in its own window.*
+
+## Your AI builds maps with you: MCP
+
+MapEditor has a [Model Context Protocol](https://modelcontextprotocol.io) server built in, so Claude or any other MCP
+client can work on a map with you. It is the same map in the same window: you see each change as it is made, and you can
+undo it as if you had made it yourself.
+
+Ask in plain words:
+
+- *"Place a row of crates along this wall and stand them on the ground."*
+- *"Make this rusty texture look clean, and show me the crane with it."*
+- *"Add a ladder up to the roof, and make sure the AI players can still walk around it."*
+- *"Check the map for problems and fix the missing models."*
+
+More than 50 tools:
+
+| | What your AI can do |
+|---|---|
+| **Look** | Draw the map or a model from anywhere, with the edits not saved yet, without moving your view. List what is placed, and check the map for mistakes |
+| **Build** | Place, move, copy, replace and delete props, trees and rocks, add ladders and starting points, keep groups as prefabs |
+| **Make it play right** | Set what is solid and where the AI can walk, and change doors, switches, objectives, actors and texts |
+| **Models and textures** | Shape models, add new ones or bring in an OBJ, paint and replace textures, bake light |
+| **Characters** | Change bodies, gear and animations |
+| **Files** | Browse a disc image down to its records, take out pictures, sounds and films, save a map, a memory card pack or a new disc image |
+| **The window** | See a screenshot, click, type and run commands as you would |
+
+Not every game has every edit: SOCOM II has them all.
+
+**Connect it.** For Claude Code:
+
+```powershell
+claude mcp add map-editor -- C:\path\to\MapEditor.exe mcp
+```
+
+Other clients start the same program, `MapEditor.exe`, with `mcp` after it (standard input and output). It works in the
+MapEditor that is open, and opens it when it is not. In
+[Code Designer Studio](https://github.com/FatalityDevelopment/CodeDesignerStudio) every chat has these tools while its Map
+Editor pack is on.
+
+**Your files stay safe.** A map's file does not change until it is saved, and the AI is told to save only when you ask. The
+original of a map saved over is kept once as `.bak`. The open MapEditor listens on your PC only, and
+`%APPDATA%\MapEditor\mcp.json` has its port and a token that is new each time it starts.
+
+## What it opens
 
 Opens, edits and saves the maps, models, textures and animations of:
 
@@ -80,20 +125,6 @@ time: starting it again opens the files in the one that is open.
 
 Settings (Ctrl+,), keyboard shortcuts, prefabs and presets are in `%APPDATA%\MapEditor`. When it starts for the first
 time it copies there what the Map Editor of Code Designer Studio kept.
-
-## With an AI agent
-
-`MapEditor.exe mcp` is an MCP server on standard input and output. Its tools (`assets_open`, `assets_edit`,
-`assets_view`, …) work in the MapEditor that is open, on the same map and with the same undo as the user, and open it
-when it is not; the `ui_*` ones look at the window and use it. For Claude Code:
-
-```powershell
-claude mcp add map-editor -- C:\path\to\MapEditor.exe mcp
-```
-
-Code Designer Studio lists it by itself (its Map Editor pack) once it knows where the program is.
-
-The open MapEditor listens on loopback only, and `%APPDATA%\MapEditor\mcp.json` has its port and a token of that run.
 
 ## The code
 
