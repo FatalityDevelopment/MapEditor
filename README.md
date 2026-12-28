@@ -1,4 +1,22 @@
-# MapEditor
+<p align="center">
+  <a href="https://github.com/FatalityDevelopment/CodeDesignerStudio"><img src="https://raw.githubusercontent.com/FatalityDevelopment/CodeDesignerStudio/main/docs/images/map-editor.webp" alt="An oil rig's control room in the Map Editor, with a chair selected" width="900"></a>
+</p>
+
+<h1 align="center">MapEditor</h1>
+
+<p align="center">
+  Edit the maps, models, textures and animations of the SOCOM games and others, in 3D.
+</p>
+
+<p align="center">
+  <a href="#get-started">Get started</a> ·
+  <a href="#using-it">Using it</a> ·
+  <a href="#with-an-ai-agent">With an AI agent</a> ·
+  <a href="#the-code">The code</a> ·
+  <a href="https://github.com/FatalityDevelopment/CodeDesignerStudio">Code Designer Studio</a>
+</p>
+
+*A SOCOM II map, here in a tab of Code Designer Studio. MapEditor also runs by itself, in its own window.*
 
 Opens, edits and saves the maps, models, textures and animations of:
 
@@ -7,6 +25,23 @@ Opens, edits and saves the maps, models, textures and animations of:
   with fewer edits. Their models can be exported to SOCOM II.
 
 No game files are in this repository: open your own disc images.
+
+![A crane in the Model Editor, with its texture underneath](https://raw.githubusercontent.com/FatalityDevelopment/CodeDesignerStudio/main/docs/images/model-editor.webp)
+
+*The Model Editor: a crane's shape, and its texture underneath.*
+
+## Get started
+
+You need Windows and [Rust](https://rustup.rs).
+
+```powershell
+git clone https://github.com/FatalityDevelopment/MapEditor
+cd MapEditor
+cargo run --release
+```
+
+Then choose **File > Open Disc or Asset File…** and pick your own disc image. It is also built into
+[Code Designer Studio](https://github.com/FatalityDevelopment/CodeDesignerStudio).
 
 ## Using it
 
@@ -82,3 +117,7 @@ cargo fmt --all --check; cargo clippy --workspace --all-targets -- -D warnings; 
 ```
 
 GitHub runs the checks on every pull request.
+
+## Licence
+
+GPL-3.0, see [LICENSE](LICENSE). The games shown belong to their owners.
